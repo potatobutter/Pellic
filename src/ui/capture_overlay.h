@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "core/element_probe.h"
@@ -86,8 +88,23 @@ public:
     // One-shot initial cursor point for tests (the real cursor may sit on another
     // desktop in the harness); the next Start uses it instead of GetCursorPos.
     void SetInitialCursorPointForTest(POINT pt) noexcept { initialCursorOverrideForTest_ = pt; }
+    // One-shot millisecond clock for the activation grace period (tests move it without
+    // sleeping); the next capture uses it instead of GetTickCount64.
+    void SetClockForTest(std::function<ULONGLONG()> clock) { clockForTest_ = std::move(clock); }
+    // Re-activations the grace period has queued so far in this capture.
+    int GraceReactivationsForTest() const noexcept { return graceReactivations_; }
 
 private:
+    // How the overlay window was first shown (logged; see RevealOverlay).
+    enum class RevealReason { Immediate, FinalTarget, ProbeAnswer, CapTimer };
+    // WM_ACTIVATEAPP(FALSE): true when the overlay stays (hidden, or inside the grace period
+    // after it was shown and re-activated); false when it must cancel. See capture_overlay.cpp.
+    bool HandleAppDeactivated(LPARAM newThreadId);
+    ULONGLONG NowMs() const;
+    // Shown at the end of Start (revealed without a wait) or by RevealOverlay.
+    void ShowOverlayWindow(RevealReason reason);
+    void LogOverlayEnd(const wchar_t* why, const std::wstring& detail) const;
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -107,7 +124,7 @@ private:
     bool ApplyElementResult();
     // Shows the overlay window for the first time (deferred reveal): forces a full
     // first frame so the resolved highlight is the first thing seen.
-    void RevealOverlay();
+    void RevealOverlay(RevealReason reason);
     // While hidden, polls the real cursor: a physical move re-resolves the hover point
     // so the reveal answer covers where the cursor actually is.
     void PollCursorWhileHidden();
@@ -198,6 +215,15 @@ private:
     POINT lastPolledCursor_{};
     bool hasLastPolledCursor_ = false;
     std::optional<POINT> initialCursorOverrideForTest_;
+    // Activation grace: a WM_ACTIVATEAPP(FALSE) while the window is hidden never cancels, and
+    // one within kActivationGraceMs of the window being shown re-activates it (bounded)
+    // instead, because the previous app / a freshly started process can take activation back
+    // right after the show. Timestamps come from NowMs(); reset in Start and CleanupResources.
+    ULONGLONG startedAtMs_ = 0;
+    ULONGLONG shownAtMs_ = 0;
+    bool deferredReveal_ = false;  // Start had to wait for a probe answer before showing
+    int graceReactivations_ = 0;
+    std::function<ULONGLONG()> clockForTest_;
     // Transition hold: while true the overlay paints no hover highlight (the frozen dimmed
     // screen only) across a window change, so the new window never flashes at window level
     // before its first answer. Cleared when an answer is applied for the new window, a

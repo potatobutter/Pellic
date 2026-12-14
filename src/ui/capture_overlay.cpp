@@ -12,6 +12,7 @@
 #include <iterator>
 #include <utility>
 
+#include "core/log.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -50,6 +51,14 @@ constexpr UINT kHiddenPollMs = 20;
 // round trips measured 47-94 ms here, so normal movement is not delayed.
 constexpr UINT kWindowTransitionHoldMs = 150;
 constexpr UINT kMsgElementResult = WM_APP + 50;
+// Posted by the activation grace period (never activate from inside WM_ACTIVATEAPP itself).
+constexpr UINT kMsgReassertActivation = WM_APP + 51;
+// After the overlay was shown, another process can take activation straight back (the previous
+// app re-grabbing focus, a helper window): a WM_ACTIVATEAPP(FALSE) this soon is not the user
+// leaving, so it re-activates the overlay instead of cancelling it, at most
+// kMaxGraceReactivations times per capture. Later ones (Alt+Tab away) still cancel.
+constexpr ULONGLONG kActivationGraceMs = 500;
+constexpr int kMaxGraceReactivations = 3;
 constexpr int kProbeMoveThresholdPx = 3;
 constexpr int kProbeStaleSlackPx = 12;
 constexpr double kMinFrameIntervalSec = 1.0 / 300.0;
@@ -390,6 +399,33 @@ void TryActivateOverlayWindow(HWND hwnd) noexcept {
     if (attached) {
         ::AttachThreadInput(selfThread, foregroundThread, FALSE);
     }
+}
+
+// "pid 1234 chrome.exe" for the process owning a thread (diagnostics only; file name, no path).
+std::wstring DescribeThreadOwner(DWORD threadId) {
+    if (threadId == 0) {
+        return L"unknown thread";
+    }
+    std::wstring out = L"thread " + std::to_wstring(threadId);
+    HANDLE thread = ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId);
+    if (!thread) {
+        return out + L" (not openable)";
+    }
+    const DWORD pid = ::GetProcessIdOfThread(thread);
+    ::CloseHandle(thread);
+    if (pid == 0) {
+        return out;
+    }
+    out += L", pid " + std::to_wstring(pid);
+    if (HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH]{};
+        DWORD len = static_cast<DWORD>(std::size(path));
+        if (::QueryFullProcessImageNameW(process, 0, path, &len) && len > 0) {
+            out += L" " + LogFileNameOf(std::wstring(path, len));
+        }
+        ::CloseHandle(process);
+    }
+    return out;
 }
 
 bool EnsureOverlayClassRegistered(HINSTANCE hInst, WNDPROC wndProc) noexcept {
@@ -746,6 +782,10 @@ bool CaptureOverlay::Start(
     revealTimerArmed_ = false;
     pollTimerArmed_ = false;
     hasLastPolledCursor_ = false;
+    startedAtMs_ = NowMs();
+    shownAtMs_ = 0;
+    deferredReveal_ = false;
+    graceReactivations_ = 0;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -822,6 +862,7 @@ bool CaptureOverlay::Start(
     }
     const bool probeStarted = snapEnabled_ && snapRegions_ && probe_.Start(hwnd_, kMsgElementResult);
     awaitingReveal_ = probeStarted && initialNeedsProbe;
+    deferredReveal_ = awaitingReveal_;
     revealed_ = !awaitingReveal_;
     UpdateHoverAt(cursorScreenPt_);  // issues the first element query for the initial position
     if (awaitingReveal_) {
@@ -869,17 +910,7 @@ bool CaptureOverlay::Start(
     CopyBufferRect(dimmedBg_, backBuffer_, RECT{0, 0, vw, vh});
 
     if (revealed_) {
-        ::SetWindowPos(
-            hwnd_,
-            HWND_TOPMOST,
-            virtualRect_.left,
-            virtualRect_.top,
-            vw,
-            vh,
-            SWP_SHOWWINDOW);
-        ::ShowWindow(hwnd_, SW_SHOW);
-        TryActivateOverlayWindow(hwnd_);
-        ::UpdateWindow(hwnd_);
+        ShowOverlayWindow(RevealReason::Immediate);
     }
     // Otherwise the window stays hidden: RevealOverlay shows it with the resolved
     // highlight as its first frame (or the reveal cap timer shows the logical rect).
@@ -970,7 +1001,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     // Bounded hidden wait expired with no applied answer (slow/hung
                     // helper): show the overlay with the logical window-level highlight
                     // instead of waiting longer. RevealOverlay forces the first frame.
-                    RevealOverlay();
+                    RevealOverlay(RevealReason::CapTimer);
                 }
                 return 0;
             }
@@ -1151,6 +1182,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (mouseDown_ && !finishing_ && reinterpret_cast<HWND>(lParam) != hwnd) {
                 mouseDown_ = false;
                 dragging_ = false;
+                LogOverlayEnd(L"mouse capture taken", L"new capture owner " + std::to_wstring(static_cast<unsigned long long>(lParam)));
                 Cancel();
                 return 0;
             }
@@ -1158,17 +1190,33 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_ACTIVATEAPP:
             if (wParam == FALSE && active_ && !finishing_) {
+                // lParam is the thread that got the activation. Hidden (awaiting the probe
+                // answer) or just shown: stay, see HandleAppDeactivated.
+                if (HandleAppDeactivated(lParam)) {
+                    return 0;
+                }
                 Cancel();
                 return 0;
             }
             break;
 
+        case kMsgReassertActivation:
+            if (active_ && !finishing_ && revealed_ && hwnd_) {
+                ::SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                TryActivateOverlayWindow(hwnd_);
+            }
+            return 0;
+
         case WM_CLOSE:
+            if (active_ && !finishing_) {
+                LogOverlayEnd(L"WM_CLOSE", std::wstring());
+            }
             Cancel();
             return 0;
 
         case WM_DESTROY:
             if (active_ && !finishing_) {
+                LogOverlayEnd(L"window destroyed", std::wstring());
                 if (timerArmed_) {
                     ::KillTimer(hwnd, kTimerFramePace);
                     timerArmed_ = false;
@@ -1760,6 +1808,11 @@ void CaptureOverlay::CleanupResources() noexcept {
     revealed_ = true;
     hasLastPolledCursor_ = false;
     initialCursorOverrideForTest_.reset();
+    startedAtMs_ = 0;
+    shownAtMs_ = 0;
+    deferredReveal_ = false;
+    graceReactivations_ = 0;
+    clockForTest_ = nullptr;
     highlightHold_ = false;
     firstProbeAnswerApplied_ = false;
     dirtyPending_ = false;
@@ -1967,7 +2020,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             ClearHighlightHold();
             RefreshHoverFromChain();
             if (awaitingReveal_) {
-                RevealOverlay();  // final without a probe answer: show it right away
+                RevealOverlay(RevealReason::FinalTarget);  // final without a probe answer: show it right away
             }
             return;
         }
@@ -1982,7 +2035,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     chainHasDisplay_ = false;
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
     if (awaitingReveal_) {
-        RevealOverlay();  // final without a probe answer: show it right away
+        RevealOverlay(RevealReason::FinalTarget);  // final without a probe answer: show it right away
     }
 }
 
@@ -2146,7 +2199,7 @@ bool CaptureOverlay::ApplyElementResult() {
     ClearHighlightHold();
     RefreshHoverFromChain();
     if (awaitingReveal_) {
-        RevealOverlay();
+        RevealOverlay(RevealReason::ProbeAnswer);
     }
     if (firstAnswer && !prefetchRequested_) {
         // The reveal path is unchanged (the first answer above was served first and
@@ -2160,7 +2213,71 @@ bool CaptureOverlay::ApplyElementResult() {
     return true;
 }
 
-void CaptureOverlay::RevealOverlay() {
+ULONGLONG CaptureOverlay::NowMs() const {
+    return clockForTest_ ? clockForTest_() : ::GetTickCount64();
+}
+
+void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
+    ::SetWindowPos(
+        hwnd_,
+        HWND_TOPMOST,
+        virtualRect_.left,
+        virtualRect_.top,
+        RectWidth(virtualRect_),
+        RectHeight(virtualRect_),
+        SWP_SHOWWINDOW);
+    ::ShowWindow(hwnd_, SW_SHOW);
+    TryActivateOverlayWindow(hwnd_);
+    ::UpdateWindow(hwnd_);
+    shownAtMs_ = NowMs();
+    const wchar_t* how = L"immediately";
+    switch (reason) {
+        case RevealReason::Immediate: break;
+        case RevealReason::FinalTarget: how = L"final target without a probe answer"; break;
+        case RevealReason::ProbeAnswer: how = L"probe answer"; break;
+        case RevealReason::CapTimer: how = L"reveal cap timer"; break;
+    }
+    LogInfo(
+        L"overlay",
+        std::wstring(L"shown: ") + how + L", " + std::to_wstring(shownAtMs_ - startedAtMs_) +
+            L" ms after start, foreground=" + (::GetForegroundWindow() == hwnd_ ? L"overlay" : L"other"));
+}
+
+void CaptureOverlay::LogOverlayEnd(const wchar_t* why, const std::wstring& detail) const {
+    const std::wstring since =
+        shownAtMs_ != 0 ? std::to_wstring(NowMs() - shownAtMs_) + L" ms after shown" : std::wstring(L"never shown");
+    LogInfo(
+        L"overlay",
+        std::wstring(L"ended without user action: ") + why + L", " + since + L", deferred reveal=" +
+            (deferredReveal_ ? L"yes" : L"no") + (detail.empty() ? std::wstring() : L", " + detail));
+}
+
+bool CaptureOverlay::HandleAppDeactivated(LPARAM newThreadId) {
+    const std::wstring other = DescribeThreadOwner(static_cast<DWORD>(newThreadId));
+    if (!revealed_) {
+        // Still hidden, awaiting the probe answer: nothing is on screen to lose, and the
+        // reveal activates the window itself.
+        LogInfo(L"overlay", L"app deactivated while hidden (kept), activation went to " + other);
+        return true;
+    }
+    const ULONGLONG sinceShown = NowMs() - shownAtMs_;
+    if (shownAtMs_ != 0 && sinceShown < kActivationGraceMs && graceReactivations_ < kMaxGraceReactivations) {
+        ++graceReactivations_;
+        LogInfo(
+            L"overlay",
+            L"app deactivated " + std::to_wstring(sinceShown) + L" ms after shown (kept, re-activating " +
+                std::to_wstring(graceReactivations_) + L"/" + std::to_wstring(kMaxGraceReactivations) +
+                L"), activation went to " + other);
+        if (hwnd_) {
+            ::PostMessageW(hwnd_, kMsgReassertActivation, 0, 0);
+        }
+        return true;
+    }
+    LogOverlayEnd(L"app deactivated", L"activation went to " + other);
+    return false;
+}
+
+void CaptureOverlay::RevealOverlay(RevealReason reason) {
     if (revealed_ || !hwnd_) {
         return;
     }
@@ -2175,17 +2292,7 @@ void CaptureOverlay::RevealOverlay() {
     prevPillLocal_ = {};
     prevLoupeLocal_ = {};
     dirtyPending_ = true;
-    ::SetWindowPos(
-        hwnd_,
-        HWND_TOPMOST,
-        virtualRect_.left,
-        virtualRect_.top,
-        RectWidth(virtualRect_),
-        RectHeight(virtualRect_),
-        SWP_SHOWWINDOW);
-    ::ShowWindow(hwnd_, SW_SHOW);
-    TryActivateOverlayWindow(hwnd_);
-    ::UpdateWindow(hwnd_);
+    ShowOverlayWindow(reason);
 }
 
 void CaptureOverlay::PollCursorWhileHidden() {
