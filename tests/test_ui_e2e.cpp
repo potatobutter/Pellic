@@ -2341,6 +2341,103 @@ void TestHoverStaysOnContentArea(HINSTANCE hInst) {
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 }
 
+void TestPrefetchPartialSnapshotFallsBack(HINSTANCE hInst) {
+    std::printf("Running TestPrefetchPartialSnapshotFallsBack...\n");
+    const RECT screenRect{0, 0, 800, 600};
+    const RECT rightInner{450, 100, 750, 500};
+    const RECT leftInner{50, 50, 350, 550};
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+    ASSERT_TRUE(!desktop.Empty());
+    auto makeWin = [&](int w, int h) {
+        return ::CreateWindowExW(0, L"STATIC", L"prefetch-app", WS_POPUP, 0, 0, w, h, nullptr, nullptr, hInst,
+                                 nullptr);
+    };
+    HWND appWin = makeWin(800, 600);
+    HWND frontWin = makeWin(100, 100);
+    HWND hiddenWin = makeWin(100, 100);
+    ASSERT_TRUE(appWin && frontWin && hiddenWin);
+    // No helper process: nothing but the injected frames decides the highlight.
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+    // Front to back: a small window above the app, the app, and a window entirely
+    // covered by the app (never hoverable, so never prefetched).
+    std::vector<pellic::WindowSnapRect> windows = {{frontWin, RECT{100, 100, 200, 200}},
+                                                   {appWin, screenRect},
+                                                   {hiddenWin, RECT{300, 300, 400, 400}}};
+    auto sameRect = [](const RECT& a, const RECT& b) { return ::EqualRect(&a, &b) != FALSE; };
+    auto entry = [](RECT rc, int parent, bool frontier = false) {
+        return pellic::SnapshotEntry{rc, pellic::ElementKind::Pane, parent, frontier};
+    };
+    auto prefetchFrame = [&](bool partial, bool leftExpanded) {
+        pellic::ElementProbeResult res;
+        res.isPrefetch = true;
+        res.isPartial = partial;
+        res.hwnd = appWin;
+        res.windowRect = screenRect;
+        res.snapshot.entries.push_back(pellic::SnapshotEntry{screenRect, pellic::ElementKind::Window, -1});
+        res.snapshot.entries.push_back(entry(RECT{0, 0, 400, 600}, 0, !leftExpanded));
+        res.snapshot.entries.push_back(entry(RECT{400, 0, 800, 600}, 0));
+        res.snapshot.entries.push_back(entry(rightInner, 2));
+        if (leftExpanded) {
+            res.snapshot.entries.push_back(entry(leftInner, 1));
+        }
+        return res;
+    };
+
+    pellic::CaptureOverlay overlay;
+    const POINT start{200, 300};
+    overlay.SetInitialCursorPointForTest(start);
+    bool finished = false;
+    ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, windows, [&](pellic::CaptureResult) {
+        finished = true;
+    }));
+    HWND ov = overlay.Handle();
+    ASSERT_TRUE(ov != nullptr && overlay.ProbeRunningForTest());
+    // The first answer (window level only) reveals the overlay and starts the prefetch:
+    // the window under the cursor FIRST, the fully covered window left out.
+    pellic::ElementProbeResult first;
+    first.hwnd = appWin;
+    first.point = start;
+    ASSERT_TRUE(overlay.InjectProbeResultForTest(first));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), screenRect));
+    ASSERT_EQ(overlay.HoverStatsForTest().prefetchRequested, 2);
+    ASSERT_TRUE(overlay.HoverStatsForTest().firstHwnd == appWin);
+
+    // A partial snapshot (the left pane was not expanded yet): a point under the
+    // unexpanded pane is NOT resolved to a coarse rectangle, it stays on the probe path...
+    overlay.InjectProbeResultForTest(prefetchFrame(true, false));
+    ASSERT_EQ(overlay.HoverStatsForTest().prefetchPartial, 1);
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), screenRect));
+    // ...while a point the collected part covers resolves locally, with no answer.
+    const POINT right{600, 300};
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(right.x, right.y));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), rightInner));
+    ASSERT_TRUE(overlay.HoverStatsForTest().localResolutions >= 1);
+    // Back over the unexpanded pane: the miss is a probe wait, the highlight falls back
+    // to the window (never to the partial snapshot's coarse left pane).
+    const int probeRequestsBefore = overlay.HoverStatsForTest().probeRequests;
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(start.x, start.y));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), screenRect));
+    ASSERT_TRUE(overlay.HoverStatsForTest().probeRequests > probeRequestsBefore);
+
+    // The final snapshot lands (the held partial is kept, the cache entry is replaced):
+    // the same point now resolves locally from the cache, still without any answer.
+    overlay.InjectProbeResultForTest(prefetchFrame(false, true));
+    ASSERT_EQ(overlay.HoverStatsForTest().prefetchFinal, 1);
+    ASSERT_TRUE(overlay.HoverStatsForTest().firstFinalReceived && overlay.HoverStatsForTest().firstComplete);
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(start.x + 30, start.y));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), leftInner));
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(right.x, right.y));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), rightInner));
+
+    overlay.Cancel();
+    PumpMessages(30);
+    ASSERT_TRUE(finished && !overlay.IsActive());
+    ::DestroyWindow(appWin);
+    ::DestroyWindow(frontWin);
+    ::DestroyWindow(hiddenWin);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
 void TestGalleryWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
@@ -3714,6 +3811,7 @@ int main() {
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestOverlayActivationGrace(hInst);
     TestHoverStaysOnContentArea(hInst);
+    TestPrefetchPartialSnapshotFallsBack(hInst);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
     TestElementPrefetchE2E(hInst);
