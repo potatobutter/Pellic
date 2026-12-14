@@ -91,6 +91,9 @@ public:
     // One-shot millisecond clock for the activation grace period (tests move it without
     // sleeping); the next capture uses it instead of GetTickCount64.
     void SetClockForTest(std::function<ULONGLONG()> clock) { clockForTest_ = std::move(clock); }
+    // Applies a probe answer exactly as the worker's would be (tests drive deterministic
+    // answer sequences without the helper or the message queue); true when it was applied.
+    bool InjectProbeResultForTest(ElementProbeResult res);
     // Re-activations the grace period has queued so far in this capture.
     int GraceReactivationsForTest() const noexcept { return graceReactivations_; }
     // One-shot hook run inside the next show after the grace timestamp is set and before
@@ -125,6 +128,7 @@ private:
     // accepted (the caller must repaint even when the rectangle is unchanged, because
     // clearing a hold or revealing changes what is painted at the same rectangle).
     bool ApplyElementResult();
+    bool ApplyProbeResult(ElementProbeResult& res);
     // Shows the overlay window for the first time (deferred reveal): forces a full
     // first frame so the resolved highlight is the first thing seen.
     void RevealOverlay(RevealReason reason);
@@ -134,6 +138,11 @@ private:
     void ArmRevealTimers();
     void DisarmRevealTimers() noexcept;
     void RefreshHoverFromChain();
+    // True when switching the highlight to `next` would only widen it to an ancestor level
+    // (a rectangle strictly containing the shown one) while the cursor is still inside the
+    // shown one. See ApplyProbeResult / TryApplySnapshot (highlight stability).
+    bool WouldWidenHighlight(const RECT& next) const noexcept;
+    void LogKeptInnerHighlight(const wchar_t* source, const RECT& kept, const RECT& wider);
     // When a sticky wheel target is active, resolves screenPt through it (the Window
     // level for a window target, the closest-sized level for a size target, the
     // default where neither applies); otherwise leaves levelsUp_ alone.
@@ -227,6 +236,11 @@ private:
     bool deferredReveal_ = false;  // Start had to wait for a probe answer before showing
     int graceReactivations_ = 0;
     bool loggedSelfDeactivation_ = false;
+    // Highlight stability: the chain whose level hoverRect_ was last taken from (a rectangle
+    // from another window's chain never blocks this window's levels), and the once-per-
+    // capture log of a kept inner highlight.
+    HWND hoverHwnd_ = nullptr;
+    bool loggedKeptInner_ = false;
     std::function<void()> beforeActivateHookForTest_;
     std::function<ULONGLONG()> clockForTest_;
     // Transition hold: while true the overlay paints no hover highlight (the frozen dimmed

@@ -787,6 +787,8 @@ bool CaptureOverlay::Start(
     deferredReveal_ = false;
     graceReactivations_ = 0;
     loggedSelfDeactivation_ = false;
+    hoverHwnd_ = nullptr;
+    loggedKeptInner_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -1814,6 +1816,8 @@ void CaptureOverlay::CleanupResources() noexcept {
     deferredReveal_ = false;
     graceReactivations_ = 0;
     loggedSelfDeactivation_ = false;
+    hoverHwnd_ = nullptr;
+    loggedKeptInner_ = false;
     clockForTest_ = nullptr;
     beforeActivateHookForTest_ = nullptr;
     highlightHold_ = false;
@@ -2037,6 +2041,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     snapshotHwnd_ = nullptr;
     chainHasDisplay_ = false;
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
+    hoverHwnd_ = nullptr;
     if (awaitingReveal_) {
         RevealOverlay(RevealReason::FinalTarget);  // final without a probe answer: show it right away
     }
@@ -2064,7 +2069,46 @@ void CaptureOverlay::RefreshHoverFromChain() {
     const RECT rc = RectForLevelsUp(chain_, levelsUp_);
     if (RectWidth(rc) >= kMinSelectionSizePx && RectHeight(rc) >= kMinSelectionSizePx) {
         hoverRect_ = rc;
+        hoverHwnd_ = chainHwnd_;
     }
+}
+
+// Highlight stability. The screen is frozen while the overlay is up, so the element under a
+// point never changes, yet the sources that set the level disagree about which chain a point
+// has: a window-level / Win32-fallback answer without the content region, a full answer,
+// a snapshot-built chain, a stale answer. Each one overwrites the level with its own default,
+// so the highlight alternated between the window and the content element on every answer
+// while the cursor stayed inside that element (fullscreen browsers: window == display, the
+// content area is the only inner level). A source that would only widen the highlight to an
+// ancestor while the cursor is still inside the shown rectangle is therefore not applied;
+// leaving the shown rectangle, entering an inner level, another window and a sticky wheel
+// target all resolve as before.
+bool CaptureOverlay::WouldWidenHighlight(const RECT& next) const noexcept {
+    if (stickyTarget_.active || highlightHold_ || awaitingReveal_ || !revealed_ || hoverHwnd_ == nullptr ||
+        hoverHwnd_ != chainHwnd_) {
+        return false;
+    }
+    const RECT& cur = hoverRect_;
+    if (RectWidth(cur) < kMinSelectionSizePx || RectHeight(cur) < kMinSelectionSizePx ||
+        ::PtInRect(&cur, cursorScreenPt_) == FALSE) {
+        return false;
+    }
+    const bool contains = next.left <= cur.left && next.top <= cur.top && next.right >= cur.right &&
+                          next.bottom >= cur.bottom;
+    return contains && ::EqualRect(&next, &cur) == FALSE;
+}
+
+void CaptureOverlay::LogKeptInnerHighlight(const wchar_t* source, const RECT& kept, const RECT& wider) {
+    if (loggedKeptInner_) {
+        return;
+    }
+    loggedKeptInner_ = true;
+    LogInfo(
+        L"overlay",
+        std::wstring(L"kept the inner highlight ") + std::to_wstring(RectWidth(kept)) + L"x" +
+            std::to_wstring(RectHeight(kept)) + L" over a wider " + source + L" level " +
+            std::to_wstring(RectWidth(wider)) + L"x" + std::to_wstring(RectHeight(wider)) +
+            L" (cursor still inside it; logged once per capture)");
 }
 
 void CaptureOverlay::ApplyStickySelection(POINT screenPt) {
@@ -2088,6 +2132,14 @@ bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
         return false;
     }
     ElementChain full = WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
+    {
+        const bool fullHasDisplay = full.size() > windowChain.size();
+        const RECT resolved = RectForLevelsUp(full, DefaultLevelsUp(full, screenPt, fullHasDisplay, minSize));
+        if (WouldWidenHighlight(resolved)) {
+            LogKeptInnerHighlight(L"snapshot", hoverRect_, resolved);
+            return false;  // the chain and level in hand keep the inner highlight
+        }
+    }
     chainHasDisplay_ = full.size() > windowChain.size();
     chain_ = std::move(full);
     // The snapshot chain's own default (before any sticky override -- a window target
@@ -2114,6 +2166,14 @@ bool CaptureOverlay::ApplyElementResult() {
     if (!probe_.TakeResult(res)) {
         return false;
     }
+    return ApplyProbeResult(res);
+}
+
+bool CaptureOverlay::InjectProbeResultForTest(ElementProbeResult res) {
+    return active_ && !finishing_ && ApplyProbeResult(res);
+}
+
+bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     if (res.isPrefetchEnd) {
         return false;  // batch terminator: nothing to paint, the cache already holds its windows
     }
@@ -2173,6 +2233,13 @@ bool CaptureOverlay::ApplyElementResult() {
     for (size_t i = 0; sameChain && i < next.size(); ++i) {
         sameChain = next[i].kind == chain_[i].kind &&
                     ::EqualRect(&next[i].rect, &chain_[i].rect) != FALSE;
+    }
+    if (!stickyTarget_.active && (!sameChain || newDefault != defaultLevelsUp_)) {
+        const RECT resolved = RectForLevelsUp(next, newDefault);
+        if (WouldWidenHighlight(resolved)) {
+            LogKeptInnerHighlight(L"answer", hoverRect_, resolved);
+            return false;  // keep the chain and level in hand; the next answer decides again
+        }
     }
     chain_ = std::move(next);
     chainHasDisplay_ = nextHasDisplay;

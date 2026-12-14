@@ -2268,6 +2268,79 @@ void TestOverlayActivationGrace(HINSTANCE hInst) {
     }
 }
 
+// Fullscreen window (rect == monitor) with a content element below it: answers for
+// neighbouring points disagree about whether the content region is in the chain (a
+// window-level / Win32-fallback answer vs a full answer, a snapshot-built chain vs a live
+// one). The highlight must not widen to the window and back while the cursor stays inside the
+// content element. Answers are injected, so no helper, desktop or pumping is involved.
+void TestHoverStaysOnContentArea(HINSTANCE hInst) {
+    std::printf("Running TestHoverStaysOnContentArea...\n");
+    const RECT screenRect{0, 0, 800, 600};      // fullscreen window == the whole screen
+    const RECT contentRect{0, 60, 800, 600};    // page content below a strip
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+    ASSERT_TRUE(!desktop.Empty());
+    HWND appWin = ::CreateWindowExW(0, L"STATIC", L"fullscreen-app", WS_POPUP, 0, 0, 800, 600,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(appWin != nullptr);
+    // No helper process: nothing but the injected answers decides the highlight.
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+    std::vector<pellic::WindowSnapRect> windows = {{appWin, screenRect}};
+
+    auto answer = [&](POINT pt, bool withContent) {
+        pellic::ElementProbeResult res;
+        res.hwnd = appWin;
+        res.point = pt;
+        if (withContent) {
+            res.elements.push_back(pellic::ElementRect{contentRect, pellic::ElementKind::Document});
+            res.elements.push_back(pellic::ElementRect{RECT{pt.x - 20, pt.y - 10, pt.x + 20, pt.y + 10},
+                                                       pellic::ElementKind::Text});
+        }  // else: the window-level answer (UIA gave nothing, or the Win32 fallback)
+        return res;
+    };
+    auto sameRect = [](const RECT& a, const RECT& b) { return ::EqualRect(&a, &b) != FALSE; };
+
+    pellic::CaptureOverlay overlay;
+    const POINT start{300, 300};
+    overlay.SetInitialCursorPointForTest(start);
+    bool finished = false;
+    ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, windows, [&](pellic::CaptureResult) {
+        finished = true;
+    }));
+    HWND ov = overlay.Handle();
+    ASSERT_TRUE(ov != nullptr && overlay.ProbeRunningForTest());
+    // First answer resolves the content element and reveals the overlay.
+    ASSERT_TRUE(overlay.InjectProbeResultForTest(answer(start, true)));
+    ASSERT_TRUE(overlay.IsRevealedForTest());
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+
+    // Moving about inside the content area while answers alternate: full answer, window-level
+    // answer, full answer, ... The highlight must stay on the content element throughout.
+    for (int i = 1; i <= 8; ++i) {
+        const POINT pt{300 + i * 17, 300 + (i % 3) * 23};
+        ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+        overlay.InjectProbeResultForTest(answer(pt, (i % 2) == 0));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+    }
+
+    // Leaving the content element (over the strip above it) still widens to the window.
+    const POINT strip{300, 30};
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(strip.x, strip.y));
+    overlay.InjectProbeResultForTest(answer(strip, false));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), screenRect));
+    // ...and coming back narrows to the content element again.
+    const POINT back{400, 320};
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(back.x, back.y));
+    overlay.InjectProbeResultForTest(answer(back, true));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+
+    overlay.Cancel();
+    PumpMessages(30);
+    ASSERT_TRUE(finished && !overlay.IsActive());
+    ::DestroyWindow(appWin);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
 void TestGalleryWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
@@ -3640,6 +3713,7 @@ int main() {
 
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestOverlayActivationGrace(hInst);
+    TestHoverStaysOnContentArea(hInst);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
     TestElementPrefetchE2E(hInst);
