@@ -3216,6 +3216,127 @@ void TestElementSnapLogic() {
                   pellic::kMaxPrefetchedWindows);
     }
 
+    // The window the cursor is in leads the work list (and is not excluded) whatever its
+    // distance; the rest stays nearest-first.
+    {
+        const HWND hCur = reinterpret_cast<HWND>(0xA1);
+        const HWND hNear = reinterpret_cast<HWND>(0xB2);
+        const HWND hFar = reinterpret_cast<HWND>(0xC3);
+        const POINT cursor{100, 100};
+        const std::vector<pellic::WindowSnapRect> windows = {
+            {hFar, RECT{900, 100, 1000, 200}},
+            {hNear, RECT{150, 100, 300, 200}},
+            {hCur, RECT{0, 0, 1200, 1000}},  // contains the cursor, but a huge window
+        };
+        const auto ordered = pellic::OrderPrefetchWindows(windows, cursor, nullptr, hCur);
+        ASSERT_EQ(ordered.size(), size_t{3});
+        ASSERT_TRUE(ordered[0].hwnd == hCur && ordered[1].hwnd == hNear && ordered[2].hwnd == hFar);
+        // Without a first window the distance (0 for the containing window) still decides.
+        const auto plain = pellic::OrderPrefetchWindows(windows, cursor, nullptr);
+        ASSERT_TRUE(plain[0].hwnd == hCur);
+        // A first window that is not in the list changes nothing.
+        const auto missing = pellic::OrderPrefetchWindows(windows, cursor, nullptr, reinterpret_cast<HWND>(0x77));
+        ASSERT_TRUE(missing[0].hwnd == hCur && missing[1].hwnd == hNear);
+        // Excluded wins over first (the legacy "skip the answered window" call).
+        const auto excl = pellic::OrderPrefetchWindows(windows, cursor, hCur, hCur);
+        ASSERT_EQ(excl.size(), size_t{2});
+    }
+
+    // Occlusion filter: windows completely covered by the ones above them in z-order are
+    // dropped; partly visible ones (an L-shaped remainder, a strip, a region covered only by
+    // several windows together vs one) stay. Front-to-back order, taskbars occlude too.
+    {
+        const RECT screenVirt{0, 0, 1000, 800};
+        const HWND h1 = reinterpret_cast<HWND>(0x11);
+        const HWND h2 = reinterpret_cast<HWND>(0x12);
+        const HWND h3 = reinterpret_cast<HWND>(0x13);
+        const HWND h4 = reinterpret_cast<HWND>(0x14);
+        const HWND h5 = reinterpret_cast<HWND>(0x15);
+        const HWND h6 = reinterpret_cast<HWND>(0x16);
+        const std::vector<pellic::WindowSnapRect> windows = {
+            {h1, RECT{0, 0, 1000, 800}},     // fullscreen on top: everything below is hidden...
+            {h2, RECT{100, 100, 400, 400}},  // ...covered by h1 alone
+            {h3, RECT{0, 0, 10, 10}},        // ...also covered
+        };
+        const auto onlyTop = pellic::FilterOccludedWindows(windows, screenVirt);
+        ASSERT_EQ(onlyTop.size(), size_t{1});
+        ASSERT_TRUE(onlyTop[0].hwnd == h1);
+
+        const std::vector<pellic::WindowSnapRect> mixed = {
+            {h1, RECT{0, 0, 500, 800}},      // left half
+            {h2, RECT{500, 0, 1000, 400}},   // top-right quarter
+            {h3, RECT{100, 100, 900, 300}},  // under h1+h2 except nothing? (x 500..900,y 300 edge)
+            {h4, RECT{0, 0, 1000, 800}},     // behind: bottom-right quarter still visible
+            {h5, RECT{600, 100, 900, 350}},  // inside h2 + slice of bottom-right? y 350 > 400? no: covered by h2 alone
+            {h6, RECT{-500, -500, -100, -100}},  // off the virtual screen: invisible
+        };
+        const auto filtered = pellic::FilterOccludedWindows(mixed, screenVirt);
+        // h3 spans y 100..300: x<500 is h1, x>=500 is h2 (y<400): fully covered by h1+h2 together.
+        // h5 (y 100..350) is inside h2 (y 0..400). h6 is outside the virtual rect.
+        ASSERT_EQ(filtered.size(), size_t{3});
+        ASSERT_TRUE(filtered[0].hwnd == h1 && filtered[1].hwnd == h2 && filtered[2].hwnd == h4);
+
+        // A window that sticks out by one pixel stays; a taskbar occludes and is itself kept.
+        const std::vector<pellic::WindowSnapRect> edge = {
+            {h1, RECT{0, 760, 1000, 800}, true},  // taskbar strip
+            {h2, RECT{0, 0, 1000, 760}},          // exactly the rest: visible
+            {h3, RECT{0, 0, 1000, 800}},          // covered by taskbar + h2 together
+            {h4, RECT{0, 0, 1000, 801}},          // one pixel row beyond the virtual rect: covered
+            {h5, RECT{-1, 0, 5, 20}},             // left strip of 1px outside: still covered
+        };
+        const auto edged = pellic::FilterOccludedWindows(edge, screenVirt);
+        ASSERT_EQ(edged.size(), size_t{2});
+        ASSERT_TRUE(edged[0].hwnd == h1 && edged[1].hwnd == h2);
+        // Empty input and empty rects.
+        ASSERT_TRUE(pellic::FilterOccludedWindows({}, screenVirt).empty());
+        const std::vector<pellic::WindowSnapRect> emptyRect = {{h1, RECT{5, 5, 5, 50}}};
+        ASSERT_TRUE(pellic::FilterOccludedWindows(emptyRect, screenVirt).empty());
+    }
+
+    // Partial (frontier) snapshots never resolve a point whose answer is unknown: an
+    // unexpanded container containing the point makes it a miss, a complete sibling branch
+    // still resolves, and a non-frontier snapshot behaves exactly as before.
+    {
+        using EK = pellic::ElementKind;
+        const RECT winRect{0, 0, 800, 600};
+        const RECT leftPane{0, 100, 400, 600};
+        const RECT rightPane{400, 100, 800, 600};
+        const RECT rightBtn{450, 150, 520, 180};
+        pellic::ElementSnapshot snap;
+        snap.entries = {
+            {winRect, EK::Window, -1},
+            {leftPane, EK::Pane, 0},
+            {rightPane, EK::Pane, 0},
+            {rightBtn, EK::Button, 2},
+        };
+        // Complete: right-pane points resolve to the pane / the button.
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{600, 300}), 2);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{470, 160}), 3);
+        // Partial: the right pane was queued but not expanded yet. Everything inside it is a
+        // miss, including the point over the button found early (the pane's unknown children
+        // could be as deep and smaller); the other branch stays resolvable.
+        snap.entries[2].frontier = true;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{600, 300}), -1);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{470, 160}), -1);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{100, 300}), 1);
+        ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(winRect, snap, POINT{600, 300}, winRect).empty());
+        ASSERT_EQ(pellic::BuildElementChainFromSnapshot(winRect, snap, POINT{100, 300}, winRect).size(), size_t{2});
+        // A frontier on the left pane instead: its points miss, the right branch resolves.
+        snap.entries[2].frontier = false;
+        snap.entries[1].frontier = true;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{100, 300}), -1);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, POINT{600, 300}), 2);
+        // The cache stores partial snapshots like any other and replaces them when complete.
+        pellic::PrefetchSnapshotCache cache;
+        const HWND hWin = reinterpret_cast<HWND>(0xE7);
+        ASSERT_TRUE(cache.Put(hWin, winRect, snap));
+        ASSERT_TRUE(cache.BuildChain(hWin, POINT{100, 300}, winRect, 120, true).empty());
+        snap.entries[1].frontier = false;
+        ASSERT_TRUE(cache.Put(hWin, winRect, snap));
+        ASSERT_EQ(cache.WindowCount(), size_t{1});
+        ASSERT_EQ(cache.BuildChain(hWin, POINT{100, 300}, winRect, 120, true).size(), size_t{2});
+    }
+
     // Prefetch cache: whole-window snapshots resolve any covered point (with the
     // small-elements cut-off), misses stay empty, and every cap rejects cleanly.
     {

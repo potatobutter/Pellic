@@ -320,7 +320,7 @@ void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool
 // The anchor is the innermost region level of the answer's raw chain whose rectangle
 // differs from the leaf's (MSAA window+client duplicate pairs share one rectangle), or
 // that region's parent when the chain ends at the region itself (so the region's siblings
-// are included), or the window when no such region exists. Entries form a tree in preorder:
+// are included), or the window when no such region exists. Entries form a tree (anchor snapshots in preorder, whole-window prefetch snapshots best-first; either way a parent index is always smaller than its children's):
 // entries[0] is the anchor (parent -1) and every other entry's parent is an earlier index.
 // Rectangles are raw screen pixels. A snapshot lives only while the overlay is open.
 inline constexpr size_t kMaxSnapshotEntries = 384;
@@ -329,13 +329,24 @@ inline constexpr size_t kMaxSnapshotEntries = 384;
 // anchor snapshot, bounded by the per-window helper time budget. The overlay cache
 // additionally caps the total across windows (kMaxPrefetchCacheEntries).
 inline constexpr size_t kMaxPrefetchSnapshotEntries = 1024;
-inline constexpr size_t kMaxPrefetchedWindows = 16;
-inline constexpr size_t kMaxPrefetchCacheEntries = 8192;
+// Windows per prefetch batch. Only windows that are at least partly visible in the frozen
+// screenshot are listed (FilterOccludedWindows), so 32 covers a busy desktop; the helper
+// walks them nearest-first and the batch ends when each is done, so a large cap costs
+// nothing unless the windows exist. The cache total below bounds the tray's memory
+// (28 bytes per entry, freed with the overlay): 16384 entries = under half a megabyte.
+inline constexpr size_t kMaxPrefetchedWindows = 32;
+inline constexpr size_t kMaxPrefetchCacheEntries = 16384;
 
 struct SnapshotEntry {
     RECT rect{};
     ElementKind kind = ElementKind::Unknown;
     int parent = -1;
+    // Prefetch walks only: this entry's children were not collected (the walk was paused,
+    // ran out of budget or entries before expanding it), so the real subtree below it is
+    // unknown. A point whose resolution would depend on such an entry is a miss
+    // (FindSnapshotEntryAt returns -1), never a coarse rectangle. Always false for the
+    // answer's anchor snapshot and for entries that are final by design (controls, depth cap).
+    bool frontier = false;
 };
 
 struct ElementSnapshot {
@@ -351,6 +362,9 @@ int SnapshotAnchorIndex(const std::vector<ElementRect>& rawInnerRects);
 // snapshot is malformed: wrong entry count, anchor not parentless, a parent index that is
 // not earlier than its child, or an empty/unknown-kind entry on the winning path). Depth
 // (ancestors below the anchor) wins first, then the smaller rectangle, then the later entry.
+// -1 also when an unexpanded (frontier) entry containing pt could still hold a child at
+// least as deep as the winner: a partial snapshot never yields a coarser rectangle than the
+// complete one would, the point simply stays on the normal probe path.
 int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt);
 
 // Window chain (no display level) for pt from a snapshot: the anchor path plus the winning
@@ -378,11 +392,21 @@ long long DistanceSqPointToRect(POINT pt, const RECT& rc) noexcept;
 
 // The prefetch work list for a capture: the given visible top-level windows minus
 // taskbars (they have no inner regions), empty rects, HWND-less entries and
-// excludeHwnd (the window already answered for), ordered by distance from cursorPt
-// (stable for ties, so equal distances keep the frozen z-order), capped at
-// kMaxPrefetchedWindows.
+// excludeHwnd, ordered by distance from cursorPt (stable for ties, so equal distances
+// keep the frozen z-order), capped at kMaxPrefetchedWindows. firstHwnd (the window the
+// cursor is in, whose narrowing matters most) leads the list whatever its distance.
 std::vector<WindowSnapRect> OrderPrefetchWindows(const std::vector<WindowSnapRect>& windows,
-                                                 POINT cursorPt, HWND excludeHwnd);
+                                                 POINT cursorPt, HWND excludeHwnd,
+                                                 HWND firstHwnd = nullptr);
+
+// Drops the windows that are completely covered by the windows above them in the list
+// (front-to-back z-order, as CaptureVisibleWindowRects returns them): their visible part
+// -- the rectangle clipped to virtualRect -- is empty once every earlier rectangle is
+// subtracted, so FindWindowSnapAtPoint can never pick them and a snapshot of them would
+// be wasted work. Partly visible windows stay, the order is kept, and every entry
+// (taskbars included) occludes the ones behind it.
+std::vector<WindowSnapRect> FilterOccludedWindows(const std::vector<WindowSnapRect>& windows,
+                                                  const RECT& virtualRect);
 
 // One window's prefetched whole-window snapshot (anchor entry is the window itself).
 struct PrefetchedWindowSnapshot {
@@ -393,7 +417,7 @@ struct PrefetchedWindowSnapshot {
 
 // Bounded per-capture cache of prefetched snapshots, keyed by HWND. Put rejects null
 // HWNDs, snapshots with fewer than 2 entries or more than
-// kMaxPrefetchSnapshotEntries entries, malformed preorder shapes (anchor not
+// kMaxPrefetchSnapshotEntries entries, malformed shapes (anchor not
 // parentless, a parent index not earlier than its child), more than
 // kMaxPrefetchedWindows windows, and inserts that would push the total entry count
 // past kMaxPrefetchCacheEntries (replacing a window's snapshot re-counts only its own

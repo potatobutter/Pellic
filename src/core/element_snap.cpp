@@ -539,6 +539,7 @@ int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt) {
     int bestIdx = -1;
     int bestDepth = -1;
     long long bestArea = 0;
+    int deepestFrontier = -1;  // depth of the deepest unexpanded entry containing pt
     for (int i = 1; i < static_cast<int>(entries.size()); ++i) {
         const SnapshotEntry& entry = entries[static_cast<size_t>(i)];
         if (!SnapshotEntryUsable(entry) || ::PtInRect(&entry.rect, pt) == FALSE) {
@@ -548,12 +549,20 @@ int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt) {
         if (depth < 0 || !SnapshotPathUsable(entries, i)) {
             continue;
         }
+        if (entry.frontier && depth > deepestFrontier) {
+            deepestFrontier = depth;
+        }
         const long long area = static_cast<long long>(RectWidthPx(entry.rect)) * RectHeightPx(entry.rect);
         if (bestIdx < 0 || depth > bestDepth || (depth == bestDepth && area <= bestArea)) {
             bestIdx = i;
             bestDepth = depth;
             bestArea = area;
         }
+    }
+    // An unexpanded entry's children are unknown: one of them could contain pt at a depth
+    // at least equal to the winner's, so the complete snapshot might resolve elsewhere.
+    if (bestIdx >= 0 && deepestFrontier >= 0 && deepestFrontier + 1 >= bestDepth) {
+        return -1;
     }
     return bestIdx;
 }
@@ -585,7 +594,7 @@ long long DistanceSqPointToRect(POINT pt, const RECT& rc) noexcept {
 }
 
 std::vector<WindowSnapRect> OrderPrefetchWindows(const std::vector<WindowSnapRect>& windows,
-                                                 POINT cursorPt, HWND excludeHwnd) {
+                                                 POINT cursorPt, HWND excludeHwnd, HWND firstHwnd) {
     std::vector<WindowSnapRect> ordered;
     ordered.reserve(windows.size());
     for (const WindowSnapRect& w : windows) {
@@ -594,14 +603,71 @@ std::vector<WindowSnapRect> OrderPrefetchWindows(const std::vector<WindowSnapRec
         }
         ordered.push_back(w);
     }
-    std::stable_sort(ordered.begin(), ordered.end(), [cursorPt](const WindowSnapRect& a,
-                                                                 const WindowSnapRect& b) {
+    std::stable_sort(ordered.begin(), ordered.end(), [cursorPt, firstHwnd](const WindowSnapRect& a,
+                                                                          const WindowSnapRect& b) {
+        const bool aFirst = firstHwnd != nullptr && a.hwnd == firstHwnd;
+        const bool bFirst = firstHwnd != nullptr && b.hwnd == firstHwnd;
+        if (aFirst != bFirst) {
+            return aFirst;
+        }
         return DistanceSqPointToRect(cursorPt, a.rect) < DistanceSqPointToRect(cursorPt, b.rect);
     });
     if (ordered.size() > kMaxPrefetchedWindows) {
         ordered.resize(kMaxPrefetchedWindows);
     }
     return ordered;
+}
+
+namespace {
+
+// `region` minus `cover`: up to four rectangles appended to out (region itself when they
+// do not overlap).
+void SubtractRectInto(const RECT& region, const RECT& cover, std::vector<RECT>& out) {
+    RECT inter{};
+    if (!::IntersectRect(&inter, &region, &cover)) {
+        out.push_back(region);
+        return;
+    }
+    if (inter.top > region.top) {
+        out.push_back(RECT{region.left, region.top, region.right, inter.top});
+    }
+    if (inter.bottom < region.bottom) {
+        out.push_back(RECT{region.left, inter.bottom, region.right, region.bottom});
+    }
+    if (inter.left > region.left) {
+        out.push_back(RECT{region.left, inter.top, inter.left, inter.bottom});
+    }
+    if (inter.right < region.right) {
+        out.push_back(RECT{inter.right, inter.top, region.right, inter.bottom});
+    }
+}
+
+}  // namespace
+
+std::vector<WindowSnapRect> FilterOccludedWindows(const std::vector<WindowSnapRect>& windows,
+                                                  const RECT& virtualRect) {
+    std::vector<WindowSnapRect> kept;
+    kept.reserve(windows.size());
+    std::vector<RECT> visible;
+    std::vector<RECT> next;
+    for (size_t i = 0; i < windows.size(); ++i) {
+        visible.clear();
+        RECT clipped{};
+        if (::IntersectRect(&clipped, &windows[i].rect, &virtualRect) && !IsEmpty(clipped)) {
+            visible.push_back(clipped);
+            for (size_t j = 0; j < i && !visible.empty(); ++j) {
+                next.clear();
+                for (const RECT& region : visible) {
+                    SubtractRectInto(region, windows[j].rect, next);
+                }
+                visible.swap(next);
+            }
+        }
+        if (!visible.empty()) {
+            kept.push_back(windows[i]);
+        }
+    }
+    return kept;
 }
 
 namespace {
