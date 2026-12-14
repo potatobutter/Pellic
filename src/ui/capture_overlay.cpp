@@ -786,6 +786,7 @@ bool CaptureOverlay::Start(
     shownAtMs_ = 0;
     deferredReveal_ = false;
     graceReactivations_ = 0;
+    loggedSelfDeactivation_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -1812,7 +1813,9 @@ void CaptureOverlay::CleanupResources() noexcept {
     shownAtMs_ = 0;
     deferredReveal_ = false;
     graceReactivations_ = 0;
+    loggedSelfDeactivation_ = false;
     clockForTest_ = nullptr;
+    beforeActivateHookForTest_ = nullptr;
     highlightHold_ = false;
     firstProbeAnswerApplied_ = false;
     dirtyPending_ = false;
@@ -2218,6 +2221,20 @@ ULONGLONG CaptureOverlay::NowMs() const {
 }
 
 void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
+    // The show/activate calls below deliver WM_ACTIVATEAPP synchronously, so the grace
+    // period must already be running when they do. Everything the log needs is captured
+    // here: a cancelling deactivation cleans the overlay up (zeroing the members) mid-show.
+    const ULONGLONG shownAt = NowMs();
+    const ULONGLONG sinceStartMs = shownAt - startedAtMs_;
+    shownAtMs_ = shownAt;
+    if (beforeActivateHookForTest_) {
+        auto hook = std::move(beforeActivateHookForTest_);
+        beforeActivateHookForTest_ = nullptr;
+        hook();
+    }
+    if (!active_ || !hwnd_) {
+        return;
+    }
     ::SetWindowPos(
         hwnd_,
         HWND_TOPMOST,
@@ -2226,10 +2243,18 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         RectWidth(virtualRect_),
         RectHeight(virtualRect_),
         SWP_SHOWWINDOW);
+    if (!active_ || !hwnd_) {
+        return;  // finished during the show: nothing was shown to the user
+    }
     ::ShowWindow(hwnd_, SW_SHOW);
+    if (!active_ || !hwnd_) {
+        return;
+    }
     TryActivateOverlayWindow(hwnd_);
+    if (!active_ || !hwnd_) {
+        return;
+    }
     ::UpdateWindow(hwnd_);
-    shownAtMs_ = NowMs();
     const wchar_t* how = L"immediately";
     switch (reason) {
         case RevealReason::Immediate: break;
@@ -2239,7 +2264,7 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
     }
     LogInfo(
         L"overlay",
-        std::wstring(L"shown: ") + how + L", " + std::to_wstring(shownAtMs_ - startedAtMs_) +
+        std::wstring(L"shown: ") + how + L", " + std::to_wstring(sinceStartMs) +
             L" ms after start, foreground=" + (::GetForegroundWindow() == hwnd_ ? L"overlay" : L"other"));
 }
 
@@ -2253,10 +2278,20 @@ void CaptureOverlay::LogOverlayEnd(const wchar_t* why, const std::wstring& detai
 }
 
 bool CaptureOverlay::HandleAppDeactivated(LPARAM newThreadId) {
+    if (static_cast<DWORD>(newThreadId) == ::GetCurrentThreadId()) {
+        // Activation moved to another window of this very thread (the overlay's own show /
+        // AttachThreadInput dance reports the app as deactivated while it stays active):
+        // the app is not being left, so it never cancels and uses no grace re-activation.
+        if (!loggedSelfDeactivation_) {
+            loggedSelfDeactivation_ = true;
+            LogInfo(L"overlay", L"app deactivation to the overlay's own thread (kept, spurious)");
+        }
+        return true;
+    }
     const std::wstring other = DescribeThreadOwner(static_cast<DWORD>(newThreadId));
-    if (!revealed_) {
-        // Still hidden, awaiting the probe answer: nothing is on screen to lose, and the
-        // reveal activates the window itself.
+    if (!revealed_ || shownAtMs_ == 0) {
+        // Still hidden (awaiting the probe answer, or Start has not shown it yet): nothing is
+        // on screen to lose, and the reveal activates the window itself.
         LogInfo(L"overlay", L"app deactivated while hidden (kept), activation went to " + other);
         return true;
     }

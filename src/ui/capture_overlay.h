@@ -93,6 +93,9 @@ public:
     void SetClockForTest(std::function<ULONGLONG()> clock) { clockForTest_ = std::move(clock); }
     // Re-activations the grace period has queued so far in this capture.
     int GraceReactivationsForTest() const noexcept { return graceReactivations_; }
+    // One-shot hook run inside the next show after the grace timestamp is set and before
+    // any show/activate call (tests deliver the synchronous deactivation from there).
+    void SetBeforeActivateHookForTest(std::function<void()> hook) { beforeActivateHookForTest_ = std::move(hook); }
 
 private:
     // How the overlay window was first shown (logged; see RevealOverlay).
@@ -223,6 +226,8 @@ private:
     ULONGLONG shownAtMs_ = 0;
     bool deferredReveal_ = false;  // Start had to wait for a probe answer before showing
     int graceReactivations_ = 0;
+    bool loggedSelfDeactivation_ = false;
+    std::function<void()> beforeActivateHookForTest_;
     std::function<ULONGLONG()> clockForTest_;
     // Transition hold: while true the overlay paints no hover highlight (the frozen dimmed
     // screen only) across a window change, so the new window never flashes at window level

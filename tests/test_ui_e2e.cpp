@@ -2187,6 +2187,53 @@ void TestOverlayActivationGrace(HINSTANCE hInst) {
         ASSERT_TRUE(finished && !result.accepted && !overlay.IsActive());
     }
 
+    // (d) A deactivation whose new thread is the overlay's own thread is spurious (the show /
+    // AttachThreadInput dance inside the app): it never cancels, however late, and uses no
+    // grace re-activation.
+    {
+        ULONGLONG nowMs = 9000;
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, noHwnd, [&](pellic::CaptureResult) {
+            finished = true;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && overlay.IsRevealedForTest());
+        nowMs += 60000;
+        for (int i = 0; i < 5; ++i) {
+            ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, static_cast<LPARAM>(::GetCurrentThreadId()));
+            ASSERT_TRUE(overlay.IsActive() && !finished);
+            ASSERT_EQ(overlay.GraceReactivationsForTest(), 0);
+        }
+        ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);  // another thread, long after the grace: cancels
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+    }
+
+    // (e) A deactivation delivered synchronously from inside the show (before any show or
+    // activate call ran, clock unchanged) already falls inside the grace period: the
+    // timestamp is set before the show, so it re-activates instead of cancelling.
+    {
+        ULONGLONG nowMs = 20000;
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        bool finished = false;
+        overlay.SetBeforeActivateHookForTest([&]() {
+            ::SendMessageW(overlay.Handle(), WM_ACTIVATEAPP, FALSE, 0);
+        });
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, noHwnd, [&](pellic::CaptureResult) {
+            finished = true;
+        }));
+        ASSERT_TRUE(overlay.IsActive() && !finished);
+        ASSERT_EQ(overlay.GraceReactivationsForTest(), 1);
+        PumpMessages(30);
+        ASSERT_TRUE(overlay.IsActive() && !finished);
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+    }
+
     // (b) Still hidden, awaiting the probe answer (cursor over a window with an HWND, helper
     // running): deactivation never cancels, however late (the clock is far past the grace period).
     {
