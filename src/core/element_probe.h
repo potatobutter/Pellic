@@ -42,6 +42,10 @@ struct ElementProbeResult {
     // arrive on the same message as real answers; the overlay caches them per HWND.
     bool isPrefetch = false;
     bool isPrefetchEnd = false;
+    // isPrefetch only: a cumulative partial snapshot of a window whose walk a real
+    // request paused (entries not yet expanded are flagged frontier); a later partial
+    // or the final snapshot of the same window replaces it.
+    bool isPartial = false;
     RECT windowRect{};
 };
 
@@ -59,20 +63,23 @@ public:
     // and send one even when its anchor is unchanged; without it the helper may skip
     // re-collection and send an anchor-only reply, which keeps the tray's snapshot.
     void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false);
-    // Asks the helper to collect whole-window snapshots of the given visible windows
-    // (ordered nearest-first from cursorPt, the excludeHwnd window skipped) in the
-    // background and stream each finished snapshot back as an isPrefetch result,
-    // followed by one isPrefetchEnd result. One batch at a time: a duplicate request
-    // while one is pending or running is dropped. A real Request is always served
-    // first but only pauses the batch: the window being collected is cut short and
-    // retried after a short idle gap with no real request, and the batch ends only
-    // when every window is done or given up on (a window cut short repeatedly is
-    // dropped after a capped number of attempts and keeps the normal probe path),
-    // when a new batch supersedes it, or at shutdown. Nothing runs unless the
-    // helper session is already running (the overlay only calls this after the
-    // first real answer, with snap_regions on).
-    void RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
-                         HWND excludeHwnd);
+    // Asks the helper to collect whole-window snapshots of the given windows (the caller
+    // passes only at-least-partly-visible ones; ordered nearest-first from cursorPt with
+    // firstHwnd, the window the cursor is on, always first; excludeHwnd skipped) in the
+    // background and stream them back as isPrefetch results: partial snapshots
+    // (isPartial) while a window's walk is paused, one final snapshot per window, then
+    // one isPrefetchEnd result. Returns the number of windows requested (0: nothing
+    // sent). One batch at a time: a duplicate request while one is pending or running
+    // is dropped (returns 0). A real Request is always served first but only pauses
+    // the batch: the walk of the window being collected keeps its state and resumes
+    // after a short idle gap with no real request, so a window is never given up
+    // because the cursor keeps moving; the batch ends when every window is done (or
+    // its active time budget is spent, leaving unexpanded entries flagged frontier),
+    // when a new batch supersedes it, or at shutdown. Nothing runs unless the helper
+    // session is already running (the overlay only calls this after the first real
+    // answer, with snap_regions on).
+    int RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
+                        HWND excludeHwnd, HWND firstHwnd = nullptr);
     bool TakeResult(ElementProbeResult& out);
     // Joins the worker (waits a bounded time; a stuck cross-process call is left to finish alone).
     void Stop();

@@ -773,6 +773,8 @@ bool CaptureOverlay::Start(
     snapshotHwnd_ = nullptr;
     prefetchCache_.Clear();
     prefetchRequested_ = false;
+    stats_ = HoverStats{};
+    lastRequestAtMs_ = 0;
     probeRequested_ = false;
     highlightHold_ = false;
     holdTimerArmed_ = false;
@@ -1748,6 +1750,7 @@ void CaptureOverlay::Finish(CaptureResult result) {
     mouseDown_ = false;
     dragging_ = false;
     probe_.Stop();
+    LogHoverSummary();
 
     if (hwnd_ && ::GetCapture() == hwnd_) {
         ::ReleaseCapture();
@@ -1881,6 +1884,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     // dies with the overlay); freeing it here keeps idle tray RAM unchanged.
     prefetchCache_.Clear();
     prefetchRequested_ = false;
+    stats_ = HoverStats{};
     // stickyTarget_ is kept: the wheel target carries over to the next capture.
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
@@ -1915,6 +1919,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 bool windowChanged = false;
                 bool prevInner = false;
                 bool resolvedFromPrefetch = false;
+                bool resolvedLocally = false;
                 if (chainHwnd_ != snap->hwnd) {
                     const int prevOuterLevels = (chainHasDisplay_ && chain_.size() > 1) ? 2 : 1;
                     prevInner = chainHwnd_ != nullptr && !chain_.empty() &&
@@ -1944,7 +1949,10 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                         snapshotHwnd_ = snap->hwnd;
                         resolvedFromPrefetch = TryApplySnapshot(screenPt);
                     }
-                } else if (!TryApplySnapshot(screenPt)) {
+                    resolvedLocally = resolvedFromPrefetch;
+                } else if (TryApplySnapshot(screenPt)) {
+                    resolvedLocally = true;
+                } else {
                     // Same window, no local snapshot hit: the display level follows the
                     // monitor under the cursor (a window can span displays) before the
                     // wheel level is reconsidered.
@@ -1972,9 +1980,15 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     // change or a desktop gap) or a snapshot miss (anchor transition /
                     // outside the collected neighbourhood). On a local hit the helper
                     // skips re-collection and the confirming reply stays fast.
-                    const bool snapHit = snapshotHwnd_ == snap->hwnd && snapshot_.entries.size() >= 2 &&
-                                         FindSnapshotEntryAt(snapshot_, screenPt) >= 0;
+                    const bool snapHit = LocalSnapshotHit(snap->hwnd, screenPt);
+                    lastRequestAtMs_ = NowMs();
+                    if (!resolvedLocally) {
+                        ++stats_.probeRequests;
+                    }
                     probe_.Request(snap->hwnd, screenPt, !snapHit);
+                }
+                if (resolvedLocally) {
+                    ++stats_.localResolutions;
                 }
                 // No-jump transition hold: across a window change the highlight stays
                 // suppressed briefly when the previous highlight was an inner level or a
@@ -2118,16 +2132,42 @@ void CaptureOverlay::ApplyStickySelection(POINT screenPt) {
     levelsUp_ = ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx(), stickyTarget_);
 }
 
+bool CaptureOverlay::LocalSnapshotHit(HWND hwnd, POINT screenPt) const {
+    if (snapshotHwnd_ == hwnd && snapshot_.entries.size() >= 2 &&
+        FindSnapshotEntryAt(snapshot_, screenPt) >= 0) {
+        return true;
+    }
+    const PrefetchedWindowSnapshot* cached = prefetchCache_.Find(hwnd);
+    return cached != nullptr && FindSnapshotEntryAt(cached->snapshot, screenPt) >= 0;
+}
+
 bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
-    if (snapshotHwnd_ == nullptr || snapshotHwnd_ != chainHwnd_ || chain_.empty() ||
-        snapshot_.entries.size() < 2 || FindSnapshotEntryAt(snapshot_, screenPt) < 0) {
+    if (chainHwnd_ == nullptr || chain_.empty()) {
+        return false;
+    }
+    if (snapshotHwnd_ == chainHwnd_ && TryApplySnapshotFrom(snapshot_, screenPt)) {
+        return true;
+    }
+    // The held snapshot (the answer's 600 px neighbourhood, or a partial prefetch)
+    // does not resolve this point: the window's prefetched snapshot (its own cache
+    // entry, a whole-window one for the current window too) may. A miss in both
+    // keeps the normal probe path; snapshot_ itself is never replaced here.
+    const PrefetchedWindowSnapshot* cached = prefetchCache_.Find(chainHwnd_);
+    if (cached != nullptr) {
+        return TryApplySnapshotFrom(cached->snapshot, screenPt);
+    }
+    return false;
+}
+
+bool CaptureOverlay::TryApplySnapshotFrom(const ElementSnapshot& snapshot, POINT screenPt) {
+    if (snapshot.entries.size() < 2 || FindSnapshotEntryAt(snapshot, screenPt) < 0) {
         return false;
     }
     const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
     const RECT windowRect = chain_[static_cast<size_t>(windowIdx)].rect;
     const int minSize = ChainMinSizePx();
     ElementChain windowChain =
-        BuildElementChainFromSnapshot(windowRect, snapshot_, screenPt, virtualRect_, minSize, snapSmallElements_);
+        BuildElementChainFromSnapshot(windowRect, snapshot, screenPt, virtualRect_, minSize, snapSmallElements_);
     if (windowChain.empty()) {
         return false;
     }
@@ -2184,6 +2224,21 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         if (res.hwnd && res.snapshot.entries.size() >= 2) {
             prefetchCache_.Put(res.hwnd, res.windowRect, res.snapshot);
         }
+        if (res.isPartial) {
+            ++stats_.prefetchPartial;
+        } else if (res.hwnd) {
+            ++stats_.prefetchFinal;
+            const bool incomplete = std::any_of(res.snapshot.entries.begin(), res.snapshot.entries.end(),
+                                                [](const SnapshotEntry& e) { return e.frontier; });
+            if (incomplete) {
+                ++stats_.prefetchFinalFrontier;
+            }
+            if (res.hwnd == stats_.firstHwnd && !stats_.firstFinalReceived) {
+                stats_.firstFinalReceived = true;
+                stats_.firstComplete = !incomplete && res.snapshot.entries.size() >= 2;
+                stats_.firstFinalAfterMs = NowMs() - stats_.firstAnswerAtMs;
+            }
+        }
         // The cursor already crossed into this window before its snapshot landed and
         // no snapshot is held for it yet: adopt it and resolve locally right now.
         if (res.hwnd && res.hwnd == chainHwnd_ && snapshotHwnd_ != res.hwnd &&
@@ -2199,6 +2254,11 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     }
     if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return false;
+    }
+    if (lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x && res.point.y == lastRequestPt_.y &&
+        stats_.roundTripMs.size() < 4096) {
+        stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
+        lastRequestAtMs_ = 0;  // one sample per request
     }
     // The window rectangle this result belongs to sits below the display level when present.
     const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
@@ -2278,7 +2338,13 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         // request only pauses it in the helper (resumed after a short idle gap), and
         // windows it gives up on (or times out on) keep the normal probe path on entry.
         prefetchRequested_ = true;
-        probe_.RequestPrefetch(windows_, cursorScreenPt_, chainHwnd_);
+        // The window under the cursor goes FIRST (its whole-window snapshot is what
+        // makes narrowing inside it instant); windows entirely covered by windows above
+        // them can never be hovered and are skipped.
+        stats_.firstHwnd = chainHwnd_;
+        stats_.firstAnswerAtMs = NowMs();
+        stats_.prefetchRequested = probe_.RequestPrefetch(
+            FilterOccludedWindows(windows_, virtualRect_), cursorScreenPt_, nullptr, chainHwnd_);
     }
     return true;
 }
@@ -2333,6 +2399,37 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         L"overlay",
         std::wstring(L"shown: ") + how + L", " + std::to_wstring(sinceStartMs) +
             L" ms after start, foreground=" + (::GetForegroundWindow() == hwnd_ ? L"overlay" : L"other"));
+}
+
+void CaptureOverlay::LogHoverSummary() const {
+    // One line per capture, only when the element probe was used (never per move).
+    if (!firstProbeAnswerApplied_ && stats_.localResolutions == 0 && stats_.probeRequests == 0) {
+        return;
+    }
+    std::vector<unsigned> samples = stats_.roundTripMs;
+    std::sort(samples.begin(), samples.end());
+    const unsigned median = samples.empty() ? 0 : samples[samples.size() / 2];
+    const unsigned maxMs = samples.empty() ? 0 : samples.back();
+    std::wstring current;
+    if (stats_.prefetchRequested == 0) {
+        current = L"not requested";
+    } else if (!stats_.firstFinalReceived) {
+        current = L"not received";
+    } else {
+        current = std::wstring(stats_.firstComplete ? L"complete" : L"incomplete (frontier)") + L" " +
+                  std::to_wstring(stats_.firstFinalAfterMs) + L" ms after the first answer";
+    }
+    LogInfo(L"overlay",
+            L"hover summary: local=" + std::to_wstring(stats_.localResolutions) +
+                L" probe-waits=" + std::to_wstring(stats_.probeRequests) + L", probe round-trip n=" +
+                std::to_wstring(samples.size()) + L" median=" + std::to_wstring(median) + L" ms max=" +
+                std::to_wstring(maxMs) + L" ms, prefetch windows requested=" +
+                std::to_wstring(stats_.prefetchRequested) + L" completed=" +
+                std::to_wstring(stats_.prefetchFinal) + L" (frontier " +
+                std::to_wstring(stats_.prefetchFinalFrontier) + L") partial-frames=" +
+                std::to_wstring(stats_.prefetchPartial) + L" gave-up=" +
+                std::to_wstring((std::max)(0, stats_.prefetchRequested - stats_.prefetchFinal)) +
+                L", current-window snapshot: " + current);
 }
 
 void CaptureOverlay::LogOverlayEnd(const wchar_t* why, const std::wstring& detail) const {

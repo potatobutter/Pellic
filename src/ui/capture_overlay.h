@@ -85,6 +85,22 @@ public:
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
     size_t PrefetchedWindowCountForTest() const noexcept { return prefetchCache_.WindowCount(); }
+    // Per-capture hover/prefetch statistics (the numbers of the end-of-capture summary line).
+    struct HoverStats {
+        int localResolutions = 0;  // hover moves resolved locally (snapshot / prefetch cache)
+        int probeRequests = 0;     // requests issued for a point the local data could not resolve
+        std::vector<unsigned> roundTripMs;  // request -> applied answer (bounded sample)
+        int prefetchRequested = 0;     // windows the prefetch batch asked for
+        int prefetchFinal = 0;         // final whole-window snapshots received
+        int prefetchPartial = 0;       // partial snapshots received
+        int prefetchFinalFrontier = 0; // finals that still had unexpanded entries
+        HWND firstHwnd = nullptr;      // the window asked for first (the one under the cursor)
+        bool firstFinalReceived = false;
+        bool firstComplete = false;    // ... and it had no unexpanded entries
+        ULONGLONG firstAnswerAtMs = 0;
+        ULONGLONG firstFinalAfterMs = 0;
+    };
+    const HoverStats& HoverStatsForTest() const noexcept { return stats_; }
     // One-shot initial cursor point for tests (the real cursor may sit on another
     // desktop in the harness); the next Start uses it instead of GetCursorPos.
     void SetInitialCursorPointForTest(POINT pt) noexcept { initialCursorOverrideForTest_ = pt; }
@@ -151,6 +167,12 @@ private:
     // its anchor) and, on a hit below the anchor, provisionally replaces the chain so the
     // highlight moves instantly; the next real probe answer still confirms/replaces it.
     bool TryApplySnapshot(POINT screenPt);
+    // The snapshot lookup behind TryApplySnapshot: `snapshot` is the chain window's
+    // snapshot (the answer's, or its prefetch cache entry).
+    bool TryApplySnapshotFrom(const ElementSnapshot& snapshot, POINT screenPt);
+    // Local data (the held snapshot or the prefetch cache) resolves `screenPt` inside `hwnd`.
+    bool LocalSnapshotHit(HWND hwnd, POINT screenPt) const;
+    void LogHoverSummary() const;
     // Suppresses the painted hover highlight briefly across a window change (transition
     // hold); wheel input is swallowed meanwhile. A timer bounds the wait. The initial
     // wait for the first probe answer needs no hold: the window itself stays hidden.
@@ -275,6 +297,8 @@ private:
     // path (snap_regions on; with regions off there is no helper and no cache use).
     PrefetchSnapshotCache prefetchCache_;
     bool prefetchRequested_ = false;
+    HoverStats stats_;
+    ULONGLONG lastRequestAtMs_ = 0;  // when the last probe request was issued (round-trip stat)
 
     bool active_ = false;
     bool finishing_ = false;

@@ -39,24 +39,39 @@ constexpr uint32_t kWireRequestWantSnapshot = 1;
 // request is followed by a uint32 count and that many WirePrefetchWindow entries;
 // x/y carry the cursor point the tray ordered the batch from. The helper answers
 // with tagged prefetch frames (below) from its prefetch thread, never blocking the
-// request loop: a real request arriving mid-batch pauses the batch (the window
-// being collected is cut short and retried later, capped per window) and the
-// batch resumes once real replies settle; only a new batch or shutdown ends it.
+// request loop: a real request arriving mid-batch pauses the batch (the walk of the
+// window being collected keeps what it has and resumes where it stopped, sending a
+// partial frame meanwhile) and the batch resumes once real replies settle; only a
+// new batch or shutdown ends it.
 constexpr uint32_t kWireRequestPrefetchBatch = 2;
 // WireReplyHeader.reserved tags which frame this is (the reply pipe is a stream of
 // tagged frames because prefetch frames can land between a real request and its
 // answer): 0 = a real query answer, 1 = one prefetched window snapshot,
 // 2 = prefetch batch terminator, sent once when the batch really ends (all
-// windows done or given up on, a new batch superseding it, or shutdown).
+// windows done, a new batch superseding it, or shutdown), 3 = a partial prefetch
+// snapshot of a window whose walk a real request paused: cumulative (it replaces an
+// earlier partial of the same window), possibly followed by more partials and
+// finally by one tag-1 frame. Entries whose children were not collected carry
+// kWireKindFrontier in their kind (the tray treats a point under one as unresolved).
 constexpr uint32_t kWireReplyReal = 0;
 constexpr uint32_t kWireReplyPrefetch = 1;
 constexpr uint32_t kWireReplyPrefetchEnd = 2;
-// Per-window prefetch budget in the helper: a window whose whole-window walk does not
-// finish inside it is sent with whatever entries were collected (often only the
-// anchor, which the tray then ignores or Win32-fills) and never stalls the batch, let
-// alone real requests. The tray additionally abandons waiting for a batch that makes
-// no progress for kPrefetchNoProgressTimeout (a hung app inside the helper).
-constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
+constexpr uint32_t kWireReplyPrefetchPartial = 3;
+constexpr int32_t kWireKindFrontier = 0x100;
+constexpr bool IsPrefetchSnapshotTag(uint32_t tag) noexcept {
+    return tag == kWireReplyPrefetch || tag == kWireReplyPrefetchPartial;
+}
+// Per-window prefetch budget in the helper, counted as cumulative ACTIVE walking time
+// (pauses for real requests do not consume it): a window whose whole-window walk does
+// not finish inside it is sent with whatever entries were collected, the unexpanded
+// containers flagged frontier (so the tray never trusts a rectangle the missing
+// subtree could refine), and never stalls the batch, let alone real requests. The tray
+// additionally abandons waiting for a batch that makes no progress for
+// kPrefetchNoProgressTimeout (a hung app inside the helper).
+constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(600);
+// A pause sends a partial frame only when at least this many entries were added since
+// the last frame of that window (it is a full copy of the cumulative snapshot).
+constexpr size_t kPrefetchPartialMinNewEntries = 8;
 // Resume only after this long with no real request served. Hover moves issue a
 // real request whenever the cursor passed the probe move threshold, which during
 // continuous movement is every ~16-20 ms at the overlay (the helper sees them
@@ -70,13 +85,12 @@ constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
 // every retry of every window during one continuous movement.
 constexpr auto kPrefetchResumeIdleGap = std::chrono::milliseconds(40);
 constexpr auto kPrefetchResumeMaxIdleGap = std::chrono::milliseconds(320);
-// Attempts per prefetch window before giving up on it: the first try plus two
-// retries after pause cuts. A window that keeps being cut short (cursor moves
-// again right after every resume) is dropped instead of looping forever; the
-// batch then continues with the next window.
-constexpr int kMaxPrefetchAttemptsPerWindow = 3;
+// Attempts of the atomic MSAA fallback walk (windows UIA enumerates nothing for) before
+// finishing the window without it. UIA walks resume instead of restarting, so a
+// window is never abandoned just because the cursor keeps moving.
+constexpr int kMaxPrefetchMsaaAttempts = 3;
 constexpr auto kPrefetchNoProgressTimeout = std::chrono::milliseconds(5000);
-constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(15000);
+constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(30000);
 // Whole-query budget across all descent levels. One cross-process cache build can take
 // ~650 ms by itself (plain Win32 windows), so a 400 ms budget aborted the descent before
 // level 2 and no smaller ancestor was ever sent. Keep it under the tray's reply timeout
@@ -1302,7 +1316,7 @@ struct OutFrames {
     bool Write(uint32_t tag, HWND hwnd, const std::vector<ElementRect>& chain,
                const ElementSnapshot& snapshotIn, int32_t anchorIndex) {
         ElementSnapshot snapshot = snapshotIn;
-        const size_t cap = tag == kWireReplyPrefetch ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
+        const size_t cap = IsPrefetchSnapshotTag(tag) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
         if (snapshot.entries.size() > cap) {
             snapshot.entries.resize(cap);
         }
@@ -1317,7 +1331,8 @@ struct OutFrames {
         std::vector<WireSnapshotElement> snapWire(snapshot.entries.size());
         for (size_t i = 0; i < snapshot.entries.size(); ++i) {
             snapWire[i].rc = snapshot.entries[i].rect;
-            snapWire[i].kind = static_cast<int32_t>(snapshot.entries[i].kind);
+            snapWire[i].kind = static_cast<int32_t>(snapshot.entries[i].kind) |
+                               (snapshot.entries[i].frontier ? kWireKindFrontier : 0);
             snapWire[i].parent = snapshot.entries[i].parent;
         }
         WireReplyHeader header;
@@ -1344,8 +1359,8 @@ struct PrefetchJob {
 // Pause/resume state for one prefetch batch, shared between the request loop
 // (which serves real requests first and calls BeginReal/EndReal) and the
 // prefetch thread (which collects windows). A real request sets stopCollect so
-// the walk in progress aborts at its next child check and that window is
-// re-queued; the batch resumes only once no real request is pending and
+// the walk in progress stops at its next container (it keeps its state and resumes
+// where it stopped); the batch resumes only once no real request is pending and
 // kPrefetchResumeIdleGap has passed since the last real reply was written
 // (WaitResumed). Abort is the terminal state (new batch or shutdown/EOF): it
 // wakes the waiter at once and collectors stop via the same stopCollect flag,
@@ -1443,45 +1458,181 @@ struct PrefetchControl {
     }
 };
 
-// Whole-window snapshot for one prefetched window: anchor entry = the (frozen) window
-// rect, then a full-window walk (hood = the window, cursor clamped inside it for the
-// nearest-first child order) under the per-window budget and the entry cap. UIA first;
-// when it enumerates nothing below the anchor (generic OLEACC windows), MSAA from the
-// window's client object. Partial results (deadline) keep the preorder entries
-// collected so far; the tray Win32-fills an anchor-only result or drops it. A pause
-// cut (ctrl->StopRequested() on return) is different: PrefetchMain discards the
-// partial snapshot and retries the window whole, because the preorder walk cannot
-// be resumed mid-tree.
-ElementSnapshot CollectPrefetchWindow(const UiaSession& s, const PrefetchJob& job, POINT cursorPt,
-                                      std::chrono::steady_clock::time_point deadline,
-                                      const PrefetchControl* ctrl) {
-    const std::atomic<bool>* cancel = ctrl ? &ctrl->stopCollect : nullptr;
+// Resumable whole-window walk for one prefetched window. The anchor entry is the
+// (frozen) window rect; the walk is best-first: unexpanded containers wait in `pending`
+// ordered by distance to the cursor point (ties: shallower first), so the neighbourhood
+// the user is hovering is known first and the rest fills in outward. Expanding one
+// container (one FindAllBuildCache + its entries) is atomic with respect to a pause, so
+// a real request cuts the walk only between expansions and the state (entries, pending
+// containers, spent time) is kept: the walk resumes where it stopped instead of
+// restarting, and the entries collected so far can be sent as a partial snapshot.
+// Every entry whose children were not collected yet carries `frontier`; the flag is
+// cleared once it is expanded and stays set when the walk ends first (budget, entry cap,
+// a stale or failing provider), so a consumer never resolves a point to a rectangle the
+// missing subtree could refine. Entries that are final by design (controls not under the
+// cursor point, the depth cap) are not frontier. Parents always precede their children.
+struct PrefetchWalk {
+    PrefetchJob job;
     ElementSnapshot snap;
-    snap.entries.push_back(SnapshotEntry{job.rect, ElementKind::Window, -1});
-    if (RectArea(job.rect) <= 0) {
-        return snap;
+    POINT insidePt{};
+    struct Pending {
+        ComPtr<IUIAutomationElement> el;
+        int idx = 0;
+        int depth = 0;
+        long long dist = 0;
+    };
+    std::vector<Pending> pending;
+    bool started = false;
+    int msaaAttempts = 0;
+    std::chrono::milliseconds spent{0};  // cumulative active walking time
+    size_t sentEntries = 0;              // entry count of the last frame written for it
+};
+
+enum class WalkState { Finished, Cut, OutOfBudget };
+
+// Expands one pending UIA container into `w.snap`. A failing provider call leaves the
+// entry flagged frontier (and unqueued).
+void ExpandPrefetchNode(const UiaSession& s, PrefetchWalk& w, PrefetchWalk::Pending& node) {
+    std::vector<SnapshotEntry>& entries = w.snap.entries;
+    ComPtr<IUIAutomationElementArray> kids;
+    if (FAILED(node.el->FindAllBuildCache(TreeScope_Children, s.all.p, s.cache.p, kids.put())) || !kids) {
+        return;
     }
-    const POINT clampedPt{(std::max)(cursorPt.x, job.rect.left), (std::max)(cursorPt.y, job.rect.top)};
-    const POINT insidePt{(std::min)(clampedPt.x, job.rect.right - 1), (std::min)(clampedPt.y, job.rect.bottom - 1)};
-    if (s.Usable()) {
-        ComPtr<IUIAutomationElement> root;
-        if (SUCCEEDED(s.uia->ElementFromHandle(job.hwnd, root.put())) && root) {
-            CollectSnapshotViaUia(root.p, s.cache.p, s.all.p, job.rect, job.rect, insidePt, deadline,
-                                  kMaxPrefetchSnapshotEntries, cancel, snap.entries);
+    int count = 0;
+    kids->get_Length(&count);
+    if (count > 4096) {
+        count = 4096;
+    }
+    struct Hit {
+        ComPtr<IUIAutomationElement> el;
+        ElementRect er{};
+        long long dist = 0;
+    };
+    std::vector<Hit> hits;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IUIAutomationElement> kid;
+        if (FAILED(kids->GetElement(i, kid.put())) || !kid) {
+            continue;
+        }
+        BOOL offscreen = FALSE;
+        kid->get_CachedIsOffscreen(&offscreen);
+        RECT rc{};
+        if (offscreen || FAILED(kid->get_CachedBoundingRectangle(&rc)) || RectArea(rc) <= 0 ||
+            !RectsIntersect(rc, w.job.rect)) {
+            continue;
+        }
+        CONTROLTYPEID controlType = 0;
+        kid->get_CachedControlType(&controlType);
+        Hit h;
+        h.el = std::move(kid);
+        h.er = ElementRect{rc, MapControlType(controlType)};
+        h.dist = DistanceSqToRect(w.insidePt, rc);
+        hits.push_back(std::move(h));
+    }
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        if (a.dist != b.dist) {
+            return a.dist < b.dist;
+        }
+        return RectArea(a.er.rect) < RectArea(b.er.rect);
+    });
+    entries[static_cast<size_t>(node.idx)].frontier = false;
+    for (Hit& h : hits) {
+        if (entries.size() >= kMaxPrefetchSnapshotEntries) {
+            entries[static_cast<size_t>(node.idx)].frontier = true;  // children cut off by the cap
+            return;
+        }
+        const int idx = static_cast<int>(entries.size());
+        entries.push_back(SnapshotEntry{h.er.rect, h.er.kind, node.idx});
+        // Same descent rule as the anchor walk: containers and the hit containing the
+        // point; a sibling control's own children cannot change sibling hit-testing.
+        if (node.depth + 1 < kSnapshotMaxDepth &&
+            (IsRegionElementKind(h.er.kind) || ::PtInRect(&h.er.rect, w.insidePt) != FALSE)) {
+            entries.back().frontier = true;
+            w.pending.push_back(PrefetchWalk::Pending{std::move(h.el), idx, node.depth + 1, h.dist});
         }
     }
-    if (snap.entries.size() < 2 && !(cancel && cancel->load()) &&
-        std::chrono::steady_clock::now() < deadline) {
+}
+
+// Runs the walk until it finishes, `cancel` is raised (a real request: Cut) or the
+// deadline passes (OutOfBudget). Resumable: call again with the same `w`.
+WalkState AdvancePrefetchWalk(const UiaSession& s, PrefetchWalk& w,
+                              std::chrono::steady_clock::time_point deadline,
+                              const std::atomic<bool>* cancel) {
+    const auto cancelled = [&] { return cancel && cancel->load(); };
+    if (!w.started) {
+        w.started = true;
+        w.snap.entries.push_back(SnapshotEntry{w.job.rect, ElementKind::Window, -1});
+        w.insidePt = POINT{(std::min)((std::max)(w.insidePt.x, w.job.rect.left), w.job.rect.right - 1),
+                           (std::min)((std::max)(w.insidePt.y, w.job.rect.top), w.job.rect.bottom - 1)};
+        if (RectArea(w.job.rect) > 0 && s.Usable()) {
+            ComPtr<IUIAutomationElement> root;
+            if (SUCCEEDED(s.uia->ElementFromHandle(w.job.hwnd, root.put())) && root) {
+                w.pending.push_back(PrefetchWalk::Pending{std::move(root), 0, 0, 0});
+            }
+        }
+    }
+    while (!w.pending.empty()) {
+        if (cancelled()) {
+            return WalkState::Cut;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return WalkState::OutOfBudget;
+        }
+        if (w.snap.entries.size() >= kMaxPrefetchSnapshotEntries) {
+            w.pending.clear();  // entry cap: the remaining containers stay frontier
+            break;
+        }
+        size_t best = 0;
+        for (size_t i = 1; i < w.pending.size(); ++i) {
+            const PrefetchWalk::Pending& a = w.pending[i];
+            const PrefetchWalk::Pending& b = w.pending[best];
+            if (a.dist < b.dist || (a.dist == b.dist && a.depth < b.depth)) {
+                best = i;
+            }
+        }
+        PrefetchWalk::Pending node = std::move(w.pending[best]);
+        if (best + 1 != w.pending.size()) {
+            w.pending[best] = std::move(w.pending.back());
+        }
+        w.pending.pop_back();
+        ExpandPrefetchNode(s, w, node);
+    }
+    // UIA enumerated nothing below the window (generic OLEACC windows): MSAA from the
+    // window's client object. That walk is one atomic call (its result is dropped
+    // when cut, and retried a bounded number of times).
+    if (w.snap.entries.size() < 2 && w.msaaAttempts < kMaxPrefetchMsaaAttempts) {
+        if (cancelled()) {
+            return WalkState::Cut;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return WalkState::OutOfBudget;
+        }
         ComPtr<IAccessible> acc;
-        if (SUCCEEDED(::AccessibleObjectFromWindow(job.hwnd, static_cast<DWORD>(OBJID_CLIENT),
+        if (SUCCEEDED(::AccessibleObjectFromWindow(w.job.hwnd, static_cast<DWORD>(OBJID_CLIENT),
                                                    __uuidof(IAccessible),
                                                    reinterpret_cast<void**>(acc.put()))) &&
             acc) {
-            CollectSnapshotViaMsaa(acc.p, job.rect, job.rect, insidePt, deadline,
-                                   kMaxPrefetchSnapshotEntries, cancel, snap.entries);
+            CollectSnapshotViaMsaa(acc.p, w.job.rect, w.job.rect, w.insidePt, deadline,
+                                   kMaxPrefetchSnapshotEntries, cancel, w.snap.entries);
+            if (cancelled()) {
+                w.snap.entries.resize(1);  // drop the interrupted walk, retry on resume
+                ++w.msaaAttempts;
+                return WalkState::Cut;
+            }
+            // A deadline- or cap-truncated MSAA walk does not say which containers
+            // were expanded: treat every container as unexpanded.
+            if (std::chrono::steady_clock::now() >= deadline ||
+                w.snap.entries.size() >= kMaxPrefetchSnapshotEntries) {
+                for (size_t i = 1; i < w.snap.entries.size(); ++i) {
+                    if (IsRegionElementKind(w.snap.entries[i].kind)) {
+                        w.snap.entries[i].frontier = true;
+                    }
+                }
+            }
         }
+        w.msaaAttempts = kMaxPrefetchMsaaAttempts;
     }
-    return snap;
+    return WalkState::Finished;
 }
 
 void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jobs, POINT cursorPt,
@@ -1489,40 +1640,47 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
     UiaSession session;
     InitUiaSession(session);
     const std::vector<ElementRect> noChain;
-    // Remaining windows in batch order; a window cut short by a real request
-    // stays at the front with its attempt count and is retried whole after the
-    // idle gap, up to kMaxPrefetchAttemptsPerWindow attempts (then given up).
-    struct QueuedJob {
-        PrefetchJob job;
-        int attempts = 0;
-    };
-    std::deque<QueuedJob> queue;
+    // Remaining windows in batch order. The walk of the front window keeps its state
+    // across real-request pauses (see PrefetchWalk); a window ends when its walk
+    // finishes or its cumulative active budget is spent, never because the cursor
+    // keeps moving.
+    std::deque<PrefetchWalk> queue;
     for (const PrefetchJob& job : jobs) {
-        queue.push_back(QueuedJob{job, 0});
+        queue.emplace_back();
+        queue.back().job = job;
+        queue.back().insidePt = cursorPt;
     }
     bool writeFailed = false;
     while (!queue.empty() && !writeFailed) {
         if (!ctrl->WaitResumed()) {
             break;  // aborted (new batch / shutdown): terminator still goes out below
         }
-        const PrefetchJob job = queue.front().job;
-        ElementSnapshot snap = CollectPrefetchWindow(
-            session, job, cursorPt, std::chrono::steady_clock::now() + kPrefetchWindowBudget, ctrl.get());
+        PrefetchWalk& w = queue.front();
+        const auto begin = std::chrono::steady_clock::now();
+        const auto remaining = kPrefetchWindowBudget - w.spent;
+        const WalkState state = AdvancePrefetchWalk(
+            session, w, begin + (remaining > std::chrono::milliseconds(0) ? remaining : std::chrono::milliseconds(0)),
+            &ctrl->stopCollect);
+        w.spent += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
         if (ctrl->Aborted()) {
-            break;  // superseded/shutting down: drop the partial snapshot
+            break;  // superseded/shutting down: drop the walk
         }
-        if (ctrl->StopRequested()) {
-            // Cut short by a real request: discard the partial walk and retry
-            // this window from the front once real replies settle. stopCollect
-            // is still set here because only WaitResumed clears a pause.
+        if (state == WalkState::Cut) {
+            // Cut short by a real request: keep the walk, share what it has so far (a
+            // cumulative partial frame) and resume after the idle gap. stopCollect is
+            // still set here because only WaitResumed clears a pause.
             ctrl->NoteCut();
-            queue.front().attempts += 1;
-            if (queue.front().attempts >= kMaxPrefetchAttemptsPerWindow) {
-                queue.pop_front();  // repeatedly cut short: give up on this window
+            if (w.snap.entries.size() >= 2 && w.snap.entries.size() >= w.sentEntries + kPrefetchPartialMinNewEntries) {
+                if (!frames->Write(kWireReplyPrefetchPartial, w.job.hwnd, noChain, w.snap, -1)) {
+                    writeFailed = true;
+                    break;
+                }
+                w.sentEntries = w.snap.entries.size();
             }
             continue;
         }
-        if (!frames->Write(kWireReplyPrefetch, job.hwnd, noChain, snap, -1)) {
+        // Finished, or the active budget is spent (unexpanded containers stay frontier).
+        if (!frames->Write(kWireReplyPrefetch, w.job.hwnd, noChain, w.snap, -1)) {
             writeFailed = true;  // tray gone: the request loop sees EOF and exits too
             break;
         }
@@ -1531,6 +1689,8 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
     }
     // Exactly one terminator, when the batch really ends for whatever reason.
     frames->Write(kWireReplyPrefetchEnd, nullptr, noChain, ElementSnapshot{}, -1);
+    // The pending UIA elements belong to this session: release them before it.
+    queue.clear();
     ReleaseUiaSession(session);
 }
 
@@ -1583,7 +1743,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
         }
         // A real request pauses any running prefetch batch immediately (real
         // requests are always served first): the walk in progress stops at its
-        // next child check, that window is re-queued, and the batch resumes
+        // next container and keeps its state, and the batch resumes
         // after the idle gap once this reply is written and no further real
         // request is pending. Only a new batch or shutdown aborts it for good.
         std::shared_ptr<PrefetchControl> pauseCtrl = prefetchCtrl;
@@ -1887,10 +2047,9 @@ public:
         }
         WireReplyHeader header;
         std::memcpy(&header, buffer_.data(), sizeof(header));
-        const size_t snapCap = header.reserved == kWireReplyPrefetch
-                                   ? kMaxPrefetchSnapshotEntries
-                                   : kMaxSnapshotEntries;
-        if (header.reserved > kWireReplyPrefetchEnd || header.chainCount > kMaxWireRects ||
+        const size_t snapCap =
+            IsPrefetchSnapshotTag(header.reserved) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
+        if (header.reserved > kWireReplyPrefetchPartial || header.chainCount > kMaxWireRects ||
             header.snapshotCount > snapCap ||
             (header.reserved == kWireReplyPrefetchEnd && (header.chainCount > 0 || header.snapshotCount > 0))) {
             malformed = true;
@@ -1931,8 +2090,10 @@ public:
                 }
                 snap.entries.reserve(header.snapshotCount);
                 for (uint32_t i = 0; i < header.snapshotCount; ++i) {
-                    snap.entries.push_back(SnapshotEntry{snapWire[i].rc, KindFromWire(snapWire[i].kind),
-                                                         static_cast<int>(snapWire[i].parent)});
+                    snap.entries.push_back(SnapshotEntry{snapWire[i].rc,
+                                                         KindFromWire(snapWire[i].kind & ~kWireKindFrontier),
+                                                         static_cast<int>(snapWire[i].parent),
+                                                         (snapWire[i].kind & kWireKindFrontier) != 0});
                 }
             }
         }
@@ -2129,10 +2290,11 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     const auto deliverPrefetchFrame = [&](const HelperFrame& frame) {
         ElementProbeResult res;
         res.isPrefetch = true;
+        res.isPartial = frame.tag == kWireReplyPrefetchPartial;
         res.hwnd = frame.hwnd;
         res.snapshot = frame.snapshot;
         res.windowRect = !res.snapshot.entries.empty() ? res.snapshot.entries[0].rect : RECT{};
-        if (res.snapshot.entries.size() < 2 && res.hwnd && RectArea(res.windowRect) > 0) {
+        if (!res.isPartial && res.snapshot.entries.size() < 2 && res.hwnd && RectArea(res.windowRect) > 0) {
             ElementSnapshot winSnap = BuildWin32WindowSnapshot(res.hwnd, res.windowRect);
             if (winSnap.entries.size() >= 2) {
                 res.snapshot = std::move(winSnap);
@@ -2187,7 +2349,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                     if (ReadNextFrame(reader, *st, deadline, frame) != FrameReadStatus::Frame) {
                         break;
                     }
-                    if (frame.tag == kWireReplyPrefetch) {
+                    if (IsPrefetchSnapshotTag(frame.tag)) {
                         deliverPrefetchFrame(frame);
                         continue;
                     }
@@ -2308,7 +2470,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 continue;
             }
             lastProgress = std::chrono::steady_clock::now();
-            if (frame.tag == kWireReplyPrefetch) {
+            if (IsPrefetchSnapshotTag(frame.tag)) {
                 deliverPrefetchFrame(frame);
             } else if (frame.tag == kWireReplyPrefetchEnd) {
                 deliverEndFrame();
@@ -2372,7 +2534,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 }
                 closeHelper();
             } else if (status == FrameReadStatus::Frame) {
-                if (frame.tag == kWireReplyPrefetch) {
+                if (IsPrefetchSnapshotTag(frame.tag)) {
                     deliverPrefetchFrame(frame);
                 } else if (frame.tag == kWireReplyPrefetchEnd) {
                     deliverEndFrame();
@@ -2472,33 +2634,38 @@ void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot)
     state_->cv.notify_all();
 }
 
-void ElementProbe::RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
-                                   HWND excludeHwnd) {
+int ElementProbe::RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
+                                  HWND excludeHwnd, HWND firstHwnd) {
     if (!state_) {
-        return;
+        return 0;
     }
     // One batch at a time: a second request while one is pending or being taken is
     // dropped (the overlay asks once per capture, after the first real answer).
     bool expected = false;
     if (!state_->prefetchRequested.compare_exchange_strong(expected, true)) {
-        return;
+        return 0;
     }
     State::PendingPrefetch batch;
-    batch.windows = OrderPrefetchWindows(windows, cursorPt, excludeHwnd);
+    batch.windows = OrderPrefetchWindows(windows, cursorPt, excludeHwnd, firstHwnd);
     batch.pt = cursorPt;
+    if (batch.windows.size() > kMaxPrefetchedWindows) {
+        batch.windows.resize(kMaxPrefetchedWindows);
+    }
+    const int requested = static_cast<int>(batch.windows.size());
     if (batch.windows.empty()) {
         state_->prefetchRequested.store(false);
-        return;
+        return 0;
     }
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->stop.load()) {
             state_->prefetchRequested.store(false);
-            return;
+            return 0;
         }
         state_->pendingPrefetch = std::move(batch);
     }
     state_->cv.notify_all();
+    return requested;
 }
 
 bool ElementProbe::TakeResult(ElementProbeResult& out) {
