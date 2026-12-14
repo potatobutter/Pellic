@@ -67,8 +67,11 @@ constexpr bool IsPrefetchSnapshotTag(uint32_t tag) noexcept {
 // containers flagged frontier (so the tray never trusts a rectangle the missing
 // subtree could refine), and never stalls the batch, let alone real requests. The tray
 // additionally abandons waiting for a batch that makes no progress for
-// kPrefetchNoProgressTimeout (a hung app inside the helper).
-constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(600);
+// kPrefetchNoProgressTimeout (a hung app inside the helper). The budget is generous
+// because one cross-process cache build on a plain Win32 window alone can take
+// ~650-750 ms and a walk needs a handful of them (root, then each container); only
+// windows that really are that slow ever reach it.
+constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(2000);
 // A pause sends a partial frame only when at least this many entries were added since
 // the last frame of that window (it is a full copy of the cumulative snapshot).
 constexpr size_t kPrefetchPartialMinNewEntries = 8;

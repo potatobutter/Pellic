@@ -1920,7 +1920,7 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
             while (::GetTickCount64() < end && !prefetchedB) {
                 holdPointA();
                 PumpMessages(40);
-                prefetchedB = overlay.PrefetchedForTest(winB);
+                prefetchedB = overlay.PrefetchedCompleteForTest(winB);
             }
         }
         std::printf("  prefetchedB=%d cachedWindows=%d\n", prefetchedB ? 1 : 0,

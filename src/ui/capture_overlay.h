@@ -84,6 +84,20 @@ public:
     // Prefetch cache state (tests prove a window change resolves instantly from a
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
+    // The cache holds a whole-window snapshot of `hwnd` with no unexpanded (frontier)
+    // entry: a partial snapshot makes PrefetchedForTest true long before this.
+    bool PrefetchedCompleteForTest(HWND hwnd) const noexcept {
+        const PrefetchedWindowSnapshot* item = prefetchCache_.Find(hwnd);
+        if (item == nullptr) {
+            return false;
+        }
+        for (const SnapshotEntry& e : item->snapshot.entries) {
+            if (e.frontier) {
+                return false;
+            }
+        }
+        return true;
+    }
     size_t PrefetchedWindowCountForTest() const noexcept { return prefetchCache_.WindowCount(); }
     // Per-capture hover/prefetch statistics (the numbers of the end-of-capture summary line).
     struct HoverStats {
