@@ -2129,6 +2129,98 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     }
 }
 
+// WM_ACTIVATEAPP(FALSE) handling: another app taking activation right after the overlay was
+// shown (or while it is still hidden awaiting the probe answer) must not cancel it; one after
+// the grace period still does (Alt+Tab away). The grace clock is injected, nothing sleeps.
+void TestOverlayActivationGrace(HINSTANCE hInst) {
+    std::printf("Running TestOverlayActivationGrace...\n");
+    const RECT virtualRect{0, 0, 1280, 720};
+    const RECT winRect{90, 70, 650, 460};
+    pellic::ImageBuffer desktop = BuildMockDesktop(winRect, RECT{560, 220, 1180, 640});
+    ASSERT_TRUE(!desktop.Empty());
+    std::vector<pellic::WindowSnapRect> noHwnd = {{nullptr, winRect}};
+
+    // (a) Shown at once (no probed window): deactivation inside the grace period keeps the
+    // overlay and queues a bounded re-activation; the 4th one in the window cancels.
+    {
+        ULONGLONG nowMs = 1000;
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, noHwnd, [&](pellic::CaptureResult) {
+            finished = true;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && overlay.IsRevealedForTest());
+        nowMs += 100;
+        for (int i = 1; i <= 3; ++i) {
+            ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+            ASSERT_TRUE(overlay.IsActive() && !finished);
+            ASSERT_EQ(overlay.GraceReactivationsForTest(), i);
+        }
+        PumpMessages(30);  // the queued re-activations run; the overlay is still alive
+        ASSERT_TRUE(overlay.IsActive() && !finished);
+        ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);  // bounded: the 4th cancels
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+    }
+
+    // (c) After the grace period the old behaviour holds: deactivation cancels.
+    {
+        ULONGLONG nowMs = 5000;
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        bool finished = false;
+        pellic::CaptureResult result{};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, noHwnd, [&](pellic::CaptureResult r) {
+            finished = true;
+            result = r;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr);
+        nowMs += 499;
+        ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        ASSERT_TRUE(overlay.IsActive() && !finished);  // still inside the grace period
+        nowMs += 2;                                    // 501 ms after shown
+        ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !result.accepted && !overlay.IsActive());
+    }
+
+    // (b) Still hidden, awaiting the probe answer (cursor over a window with an HWND, helper
+    // running): deactivation never cancels, however late (the clock is far past the grace period).
+    {
+        HWND appWin = ::CreateWindowExW(0, L"STATIC", L"grace-app", WS_POPUP, winRect.left, winRect.top,
+                                        winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                        nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(appWin != nullptr);
+        std::vector<pellic::WindowSnapRect> withHwnd = {{appWin, winRect}};
+        ULONGLONG nowMs = 100000;
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        overlay.SetInitialCursorPointForTest(POINT{300, 200});
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, withHwnd, [&](pellic::CaptureResult) {
+            finished = true;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr);
+        if (!overlay.ProbeRunningForTest() || overlay.IsRevealedForTest()) {
+            pellic_test::ReportSkip("hidden-wait deactivation (element probe helper not running)");
+        } else {
+            nowMs += 60000;
+            ::SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
+            ASSERT_TRUE(overlay.IsActive() && !finished);
+            ASSERT_TRUE(!::IsWindowVisible(hwnd) && !overlay.IsRevealedForTest());
+            ASSERT_EQ(overlay.GraceReactivationsForTest(), 0);
+        }
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+    }
+}
+
 void TestGalleryWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
@@ -3500,6 +3592,7 @@ int main() {
     const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
 
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
+    TestOverlayActivationGrace(hInst);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
     TestElementPrefetchE2E(hInst);
