@@ -74,12 +74,17 @@ enum WireStage : uint32_t {
     kStageMsaa = 7,
     kStageDescent = 8,
     kStageSnapshotWalk = 9,
-    kStageMax = kStageSnapshotWalk,
+    // A helper session could not apply the 150/300 ms connection/transaction
+    // timeouts (QI for IUIAutomation6 or a put_ call failed). The elapsed-ms
+    // field carries the failing HRESULT instead; the tray logs one WARN per
+    // capture session and does not treat this as the current query stage.
+    kStageUiaTimeoutFailed = 10,
+    kStageMax = kStageUiaTimeoutFailed,
 };
 const wchar_t* StageName(uint32_t stage) noexcept {
     switch (stage) {
     case kStageProcessCreated: return L"process created";
-    case kStageUiaCreated: return L"CUIAutomation created";
+    case kStageUiaCreated: return L"CUIAutomation8 created";
     case kStageRegistrationPending: return L"registration pending";
     case kStageRegistrationDone: return L"registration done";
     case kStageWindowLookup: return L"window lookup";
@@ -88,10 +93,14 @@ const wchar_t* StageName(uint32_t stage) noexcept {
     case kStageMsaa: return L"MSAA";
     case kStageDescent: return L"descent";
     case kStageSnapshotWalk: return L"snapshot walk";
+    case kStageUiaTimeoutFailed: return L"UIA timeouts not applied";
     default: return L"no progress frame";
     }
 }
 using ProgressFn = std::function<void(uint32_t stage)>;
+// Reports a session whose connection/transaction timeouts could not be applied
+// (the failing HRESULT); the helper forwards it to the tray as a progress frame.
+using TimeoutFailedFn = std::function<void(HRESULT)>;
 // Registration longer than this is logged once (INFO) tray-side when its done
 // frame arrives.
 constexpr uint32_t kRegistrationSlowMs = 500;
@@ -1306,7 +1315,7 @@ bool WriteExact(HANDLE h, const void* buf, DWORD size) {
 
 // One helper-side UIA session on the calling thread (its own MTA apartment): the
 // request loop and the prefetch thread each own one, created through separate
-// CUIAutomation instances, so a prefetch walk never shares cache requests with a real
+// CUIAutomation8 instances, so a prefetch walk never shares cache requests with a real
 // query. `comOk` tells the owner to CoUninitialize when the session dies.
 struct UiaSession {
     bool comOk = false;
@@ -1318,27 +1327,57 @@ struct UiaSession {
     bool Usable() const { return uia && cache && all; }
 };
 
-void InitUiaSession(UiaSession& s) {
+void InitUiaSession(UiaSession& s, const TimeoutFailedFn& onTimeoutFailed = {}) {
     // Serialized: several helper threads (request loop, registration, point
     // lookup, prefetch) create sessions concurrently, and concurrent first
-    // CUIAutomation creations in a fresh helper process intermittently fail
+    // CUIAutomation8 creations in a fresh helper process intermittently fail
     // (measured: the session came up unusable on roughly half of fresh
     // helpers). The lock covers creation only (tens of ms), never queries or
     // the registration call itself.
     static std::mutex initMutex;
     std::lock_guard<std::mutex> lock(initMutex);
     s.comOk = SUCCEEDED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    if (!s.comOk ||
-        FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
-                                  __uuidof(IUIAutomation), reinterpret_cast<void**>(s.uia.put()))) ||
-        !s.uia) {
-        s.uia.reset();
+    if (!s.comOk) {
         return;
     }
+    // CUIAutomation8, not the legacy CUIAutomation: only the new coclass
+    // exposes IUIAutomation6, and on the legacy class the QI below returns
+    // E_NOINTERFACE, so the 150/300 ms connection/transaction timeouts were
+    // silently never applied. Without them a call into a provider whose UI
+    // thread stopped pumping can block for ~100 s (measured: ElementFromHandle
+    // on such a window 113 s with CUIAutomation, 170 ms with CUIAutomation8),
+    // which also stalls focus registration. The legacy class is only a
+    // fallback for a creation failure (e.g. an older Windows build).
+    HRESULT createHr = ::CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+                                          __uuidof(IUIAutomation), reinterpret_cast<void**>(s.uia.put()));
+    if (FAILED(createHr) || !s.uia) {
+        s.uia.reset();
+        createHr = ::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                      __uuidof(IUIAutomation), reinterpret_cast<void**>(s.uia.put()));
+        if (FAILED(createHr) || !s.uia) {
+            s.uia.reset();
+            return;
+        }
+    }
     ComPtr<IUIAutomation6> uia6;
-    if (SUCCEEDED(s.uia->QueryInterface(__uuidof(IUIAutomation6), reinterpret_cast<void**>(uia6.put()))) && uia6) {
-        uia6->put_ConnectionTimeout(150);
-        uia6->put_TransactionTimeout(300);
+    const HRESULT qiHr =
+        s.uia->QueryInterface(__uuidof(IUIAutomation6), reinterpret_cast<void**>(uia6.put()));
+    if (FAILED(qiHr) || !uia6) {
+        if (onTimeoutFailed) {
+            onTimeoutFailed(qiHr);
+        }
+    } else {
+        const HRESULT connectionHr = uia6->put_ConnectionTimeout(150);
+        const HRESULT transactionHr = uia6->put_TransactionTimeout(300);
+        if (FAILED(connectionHr)) {
+            if (onTimeoutFailed) {
+                onTimeoutFailed(connectionHr);
+            }
+        } else if (FAILED(transactionHr)) {
+            if (onTimeoutFailed) {
+                onTimeoutFailed(transactionHr);
+            }
+        }
     }
     if (FAILED(s.uia->CreateCacheRequest(s.cache.put())) || !s.cache ||
         FAILED(s.uia->CreateTrueCondition(s.all.put())) || !s.all) {
@@ -1436,8 +1475,16 @@ struct OutFrames {
     }
 };
 
+// Reports a session timeout failure to the tray as a progress frame (the
+// helper never writes the log file itself; the tray logs one WARN per capture).
+TimeoutFailedFn TimeoutFailedReporter(std::shared_ptr<OutFrames> frames) {
+    return [frames](HRESULT hr) {
+        frames->WriteProgress(kStageUiaTimeoutFailed, static_cast<uint32_t>(hr), nullptr);
+    };
+}
+
 // Focus-event registration, once per helper process on its own thread with its
-// own MTA apartment and its own CUIAutomation object: AddFocusChangedEventHandler
+// own MTA apartment and its own CUIAutomation8 object: AddFocusChangedEventHandler
 // is synchronous and contacts providers across the desktop, so on a desktop with
 // a hung provider it can block for seconds. It must never delay real requests,
 // prefetch or helper exit. The no-op handler is the signal that makes Chromium
@@ -1454,7 +1501,7 @@ struct RegistrationState {
 void RegistrationMain(std::shared_ptr<OutFrames> frames, std::shared_ptr<RegistrationState> st) {
     frames->WriteProgress(kStageRegistrationPending, 0, nullptr);
     UiaSession session;
-    InitUiaSession(session);
+    InitUiaSession(session, TimeoutFailedReporter(frames));
     if (!session.Usable()) {
         st->finished.store(true);
         return;
@@ -1499,12 +1546,13 @@ void RegistrationMain(std::shared_ptr<OutFrames> frames, std::shared_ptr<Registr
 // ordering did. Only rectangles cross back; the snapshot walk stays on the
 // request thread's session (root fallback for a rectangle-only winner).
 void PointLookupMain(std::shared_ptr<PointLookupState> st, HWND target, POINT pt,
-                     std::shared_ptr<RegistrationState> reg, ProgressFn progress) {
+                     std::shared_ptr<RegistrationState> reg, ProgressFn progress,
+                     std::shared_ptr<OutFrames> frames) {
     for (int waited = 0; waited < 1000 && reg && !reg->done.load() && !reg->finished.load(); waited += 5) {
         ::Sleep(5);
     }
     UiaSession session;
-    InitUiaSession(session);
+    InitUiaSession(session, TimeoutFailedReporter(frames));
     if (!session.Usable()) {
         st->done.store(true);
         st->finished.store(true);
@@ -1822,7 +1870,7 @@ WalkState AdvancePrefetchWalk(const UiaSession& s, PrefetchWalk& w,
 void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jobs, POINT cursorPt,
                   std::shared_ptr<PrefetchControl> ctrl) {
     UiaSession session;
-    InitUiaSession(session);
+    InitUiaSession(session, TimeoutFailedReporter(frames));
     const std::vector<ElementRect> noChain;
     // Remaining windows in batch order. The walk of the front window keeps its state
     // across real-request pauses (see PrefetchWalk); a window ends when its walk
@@ -1894,7 +1942,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
         regState->finished.store(true);
     }
     UiaSession session;
-    InitUiaSession(session);
+    InitUiaSession(session, TimeoutFailedReporter(frames));
     frames->WriteProgress(
         kStageUiaCreated,
         static_cast<uint32_t>(
@@ -1973,7 +2021,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
                 pointState = std::make_shared<PointLookupState>();
                 try {
                     std::thread(PointLookupMain, pointState, targetHwnd0, POINT{req.x, req.y}, regState,
-                                progress0)
+                                progress0, frames)
                         .detach();
                 } catch (...) {
                     pointState->done.store(true);
@@ -2254,6 +2302,9 @@ struct ElementProbe::State {
     std::atomic<bool> progressSeen{false};
     std::atomic<int> lastStage{-1};
     std::atomic<long long> lastProgressElapsedMs{-1};
+    // One WARN per capture session when a helper session could not apply the
+    // UIA connection/transaction timeouts (see kStageUiaTimeoutFailed).
+    std::atomic<bool> uiaTimeoutWarned{false};
     bool done = false;
     HWND notify = nullptr;
     UINT resultMsg = 0;
@@ -2567,12 +2618,25 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 st->progressSeen.store(false);
                 st->lastStage.store(static_cast<int>(kStageProcessCreated));
                 st->lastProgressElapsedMs.store(-1);
+                st->uiaTimeoutWarned.store(false);
             }
         }
     };
     // Records one progress frame for the timeout/cancel logs. A registration
     // that took over kRegistrationSlowMs is logged once (INFO) here.
     const auto noteProgress = [&](const HelperFrame& frame) {
+        if (frame.stage == kStageUiaTimeoutFailed) {
+            // The elapsed field carries the failing HRESULT, not a duration;
+            // warn once per capture and keep the query stage untouched.
+            st->progressSeen.store(true);
+            if (!st->uiaTimeoutWarned.exchange(true)) {
+                LogWarning(L"probe",
+                           L"UI Automation connection/transaction timeouts could not be applied (" +
+                               FormatErrorCode(frame.progressElapsedMs) +
+                               L"); element queries may block on a hung app");
+            }
+            return;
+        }
         st->progressSeen.store(true);
         st->lastStage.store(static_cast<int>(frame.stage));
         st->lastProgressElapsedMs.store(static_cast<long long>(frame.progressElapsedMs));
