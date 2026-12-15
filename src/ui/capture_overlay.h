@@ -317,6 +317,11 @@ private:
     // the next answer is in flight); cleared with the chain, never kept past the overlay.
     ElementSnapshot snapshot_;
     HWND snapshotHwnd_ = nullptr;
+    // Anchor (rect + kind) of the last applied real answer, so a late snapshot
+    // frame is attached only when it still belongs to that answer's anchor.
+    RECT lastAnswerAnchorRect_{};
+    ElementKind lastAnswerAnchorKind_ = ElementKind::Unknown;
+    bool hasLastAnswerAnchor_ = false;
     // Per-HWND whole-window prefetch cache for this capture (background snapshots of
     // the other visible windows, collected after the first probe answer). A window
     // change that hits the cache resolves its chain instantly in UpdateHoverAt, so it

@@ -53,6 +53,18 @@ struct ElementProbeResult {
     // or the final snapshot of the same window replaces it.
     bool isPartial = false;
     RECT windowRect{};
+    // Late snapshot frame for the preceding real answer (sent after the answer,
+    // never instead of it): elements empty, snapshot carries the anchor path and
+    // entries. The overlay only stores it (when its anchor still matches the
+    // applied answer's anchor for the same window); it never moves the shown
+    // highlight by itself. source/chainMs/helperStartMs/retryUsed describe the
+    // real answer frame (1=MSAA, 2=UIA walk, 3=descent, 4=point lookup); on a
+    // snapshot frame chainMs carries the snapshot walk time.
+    bool isSnapshotFrame = false;
+    uint32_t source = 0;
+    uint32_t chainMs = 0;
+    uint32_t helperStartMs = 0;
+    bool retryUsed = false;
 };
 
 class ElementProbe {

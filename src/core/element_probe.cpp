@@ -1,4 +1,4 @@
-#include "core/element_probe.h"
+﻿#include "core/element_probe.h"
 #include "core/log.h"
 
 #include <objbase.h>
@@ -63,6 +63,32 @@ constexpr uint32_t kWireReplyPrefetchPartial = 3;
 // elapsed milliseconds (since helper start for init stages, since the query
 // start for query stages), header.hwnd the query target (0 for init stages).
 constexpr uint32_t kWireReplyProgress = 4;
+// Late snapshot frame for the preceding real answer (tag 5): chain entries carry
+// the snapshot's anchor path (anchorIndex = chainCount-1, or -1 for a window
+// anchor), snapshot entries the collected subtree. Sent only after the real
+// answer frame, so the answer never waits for the snapshot walk; a new real
+// request interrupts the walk between cross-process calls.
+constexpr uint32_t kWireReplySnapshot = 5;
+// Answer source carried on real/snapshot frames (header.source). 0 = none
+// (Win32 fallback / unknown). On a snapshot frame header.chainMs carries the
+// snapshot walk time instead of the chain build time.
+enum WireSource : uint32_t {
+    kSrcNone = 0,
+    kSrcMsaa = 1,
+    kSrcUiaWalk = 2,
+    kSrcDescent = 3,
+    kSrcPoint = 4,
+};
+const wchar_t* SourceName(uint32_t src) noexcept {
+    switch (src) {
+    case kSrcMsaa: return L"MSAA";
+    case kSrcUiaWalk: return L"UIA walk";
+    case kSrcDescent: return L"descent";
+    case kSrcPoint: return L"point";
+    default: return L"none";
+    }
+}
+constexpr uint32_t kWireFlagRetry = 1;
 enum WireStage : uint32_t {
     kStageProcessCreated = 0,
     kStageUiaCreated = 1,
@@ -192,6 +218,13 @@ struct WireReplyHeader {
     int32_t anchorIndex = -1;
     uint32_t reserved = 0;
     uint64_t hwnd = 0;
+    // Real answer: chain build ms, helper-start ms (since process start),
+    // source (WireSource) and flags (kWireFlagRetry). Snapshot frame: chainMs
+    // is the snapshot walk ms, source/flags repeat the answer's.
+    uint32_t chainMs = 0;
+    uint32_t helperStartMs = 0;
+    uint32_t source = 0;
+    uint32_t flags = 0;
 };
 
 // One prefetch work item after a batch request header: the frozen window to collect.
@@ -439,6 +472,7 @@ struct ChainCandidate {
     std::vector<ElementRect> rects;
     std::vector<ComPtr<IUIAutomationElement>> uiaElements;
     std::vector<ComPtr<IAccessible>> msaaElements;
+    uint32_t source = kSrcNone;
 };
 
 // Parent walk from an element already known to sit at the point up to the target window
@@ -546,6 +580,78 @@ HWND DeepestChildHwnd(HWND target, POINT pt) {
         cur = child;
     }
     return cur;
+}
+
+// Chromium windows: the web-content host under the point. The deepest visible
+// child is usually "Intermediate D3D Window", whose MSAA object describes only
+// the window itself; the `Chrome_RenderWidgetHostHWND` descendant is the host
+// whose MSAA hit test reaches the page content. Pick the smallest such window
+// containing the point (a visible one when there is one, else the smallest
+// containing one: content hosts under a D3D parent need not carry WS_VISIBLE).
+struct RenderWidgetSearch {
+    POINT pt{};
+    HWND bestVisible = nullptr;
+    long long bestVisibleArea = 0;
+    HWND bestAny = nullptr;
+    long long bestAnyArea = 0;
+};
+BOOL CALLBACK RenderWidgetEnumCb(HWND h, LPARAM lp) {
+    auto* st = reinterpret_cast<RenderWidgetSearch*>(lp);
+    wchar_t cls[64]{};
+    if (::GetClassNameW(h, cls, static_cast<int>(std::size(cls))) == 0 ||
+        std::wcscmp(cls, L"Chrome_RenderWidgetHostHWND") != 0) {
+        return TRUE;
+    }
+    RECT rc{};
+    if (::GetWindowRect(h, &rc) && ::PtInRect(&rc, st->pt)) {
+        const long long area = RectArea(rc);
+        if (area > 0 && (st->bestAny == nullptr || area < st->bestAnyArea)) {
+            st->bestAny = h;
+            st->bestAnyArea = area;
+        }
+        if (::IsWindowVisible(h) && (st->bestVisible == nullptr || area < st->bestVisibleArea)) {
+            st->bestVisible = h;
+            st->bestVisibleArea = area;
+        }
+    }
+    return TRUE;
+}
+HWND FindRenderWidgetHostHwnd(HWND target, POINT pt) {
+    if (!target) {
+        return nullptr;
+    }
+    RenderWidgetSearch st;
+    st.pt = pt;
+    ::EnumChildWindows(target, RenderWidgetEnumCb, reinterpret_cast<LPARAM>(&st));
+    return st.bestVisible ? st.bestVisible : st.bestAny;
+}
+
+bool IsChromiumWindow(HWND target, POINT pt) {
+    wchar_t cls[64]{};
+    if (target && ::GetClassNameW(target, cls, static_cast<int>(std::size(cls))) > 0 &&
+        std::wcsncmp(cls, L"Chrome_WidgetWin", 16) == 0) {
+        return true;
+    }
+    return FindRenderWidgetHostHwnd(target, pt) != nullptr;
+}
+
+// A fast MSAA chain is usable when it already describes the point below the
+// window surface: a control leaf, or a leaf covering at most 70 % of the window.
+// A leaf covering (nearly) the whole window is the window/client surface itself
+// (the D3D child, a generic pane): the descent/point paths may still find the
+// content below it, so the answer is not settled yet.
+bool MsaaChainUsable(const std::vector<ElementRect>& rects, const RECT& windowRect, POINT pt) {
+    if (rects.empty() || RectArea(windowRect) <= 0) {
+        return false;
+    }
+    const ElementRect& leaf = rects.back();
+    if (::PtInRect(&leaf.rect, pt) == FALSE || RectArea(leaf.rect) <= 0) {
+        return false;
+    }
+    if (IsControlElementKind(leaf.kind)) {
+        return true;
+    }
+    return RectArea(leaf.rect) * 10 <= RectArea(windowRect) * 7;
 }
 
 ElementKind MapMsaaRole(long role) noexcept {
@@ -729,26 +835,79 @@ void ConsiderMsaaChain(std::optional<ChainCandidate>& best, ChainCandidate cand)
     }
 }
 
-// Anchored hit test at the deepest Win32 child of the target under the point, then at the
-// target itself. Each hit is converted to UIA and walked to the target; a conversion the
-// provider refuses falls back to that hit's MSAA parent chain. The best candidate (smallest
-// innermost rectangle, then deepest) wins across anchors.
-std::optional<ChainCandidate> QueryChainViaMsaa(
-    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
-    IUIAutomationElement* root, HWND target, POINT pt,
-    std::chrono::steady_clock::time_point deadline, const ProgressFn* progress = nullptr) {
+// Anchored MSAA hit tests, fastest first: the Chromium content host under the
+// point, then the deepest Win32 child, then the target itself. Each hit's chain
+// is built purely with MSAA (accParent/accLocation/accRole, ~1-2 ms per call);
+// the UIA conversion + per-level parent walk (~18 ms/level on a slow notebook)
+// is only a last resort (QueryChainViaUiaConversion). The first anchor whose
+// chain is usable (MsaaChainUsable) wins at once -- no later anchor is walked.
+// Hits are kept so the conversion fallback can reuse them without re-hitting.
+struct MsaaFastResult {
+    std::optional<ChainCandidate> best;  // best chain seen (smallest leaf), usable or not
+    bool usable = false;                 // best came from an anchor that settled the point
+    std::vector<MsaaHit> hits;           // every successful hit, anchor order
+};
+MsaaFastResult QueryChainViaMsaaFast(HWND target, POINT pt,
+                                     std::chrono::steady_clock::time_point deadline,
+                                     const ProgressFn* progress = nullptr) {
     if (progress) {
         (*progress)(kStageMsaa);
     }
-    std::optional<ChainCandidate> best;
-    const HWND anchors[2] = {DeepestChildHwnd(target, pt), target};
-    for (int i = 0; i < 2; ++i) {
-        if (anchors[i] == nullptr || (i == 1 && anchors[1] == anchors[0]) ||
-            std::chrono::steady_clock::now() >= deadline) {
+    MsaaFastResult out;
+    RECT windowRect{};
+    ::GetWindowRect(target, &windowRect);
+    const HWND candidates[3] = {FindRenderWidgetHostHwnd(target, pt), DeepestChildHwnd(target, pt),
+                                target};
+    HWND seen[3] = {nullptr, nullptr, nullptr};
+    for (int i = 0; i < 3; ++i) {
+        const HWND anchor = candidates[i];
+        if (anchor == nullptr || std::chrono::steady_clock::now() >= deadline) {
+            continue;
+        }
+        bool duplicate = false;
+        for (int j = 0; j < i; ++j) {
+            duplicate = duplicate || seen[j] == anchor;
+        }
+        seen[i] = anchor;
+        if (duplicate) {
             continue;
         }
         MsaaHit hit;
-        if (!HitTestMsaa(anchors[i], pt, deadline, hit) || !hit.inner) {
+        if (!HitTestMsaa(anchor, pt, deadline, hit) || !hit.inner) {
+            continue;
+        }
+        ChainCandidate cand = MsaaParentChain(hit, pt, deadline);
+        cand.source = kSrcMsaa;
+        const bool usable = MsaaChainUsable(cand.rects, windowRect, pt);
+        out.hits.push_back(std::move(hit));
+        if (usable) {
+            out.best = std::move(cand);
+            out.usable = true;
+            return out;
+        }
+        ConsiderMsaaChain(out.best, std::move(cand));
+    }
+    return out;
+}
+
+// Last resort where MSAA cannot describe the point: convert a kept MSAA hit to
+// UIA and walk to the target (one cross-process call per level). Anchors are
+// tried last-first (the target window's hit reaches furthest in Chromium
+// trees). Bounded by the query deadline.
+std::optional<ChainCandidate> QueryChainViaUiaConversion(
+    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
+    IUIAutomationElement* root, HWND target, POINT pt,
+    std::chrono::steady_clock::time_point deadline, const std::vector<MsaaHit>& hits,
+    const ProgressFn* progress = nullptr) {
+    if (!uia || !walker || !cache || !root) {
+        return std::nullopt;
+    }
+    for (size_t n = hits.size(); n-- > 0;) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        const MsaaHit& hit = hits[n];
+        if (!hit.inner) {
             continue;
         }
         ComPtr<IUIAutomationElement> el;
@@ -756,24 +915,17 @@ std::optional<ChainCandidate> QueryChainViaMsaa(
         if (FAILED(hr) || !el) {
             hr = uia->ElementFromIAccessible(hit.inner.p, hit.childId, el.put());
         }
-        bool converted = false;
-        if (SUCCEEDED(hr) && el && walker) {
-            if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline, progress)) {
-                if (!chain->rects.empty()) {
-                    ConsiderMsaaChain(best, std::move(*chain));
-                    converted = true;
-                }
-                // An empty walk reached the target window itself from this anchor; let the
-                // other anchor (or the descent) describe the point instead.
+        if (FAILED(hr) || !el) {
+            continue;
+        }
+        if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline, progress)) {
+            if (!chain->rects.empty()) {
+                chain->source = kSrcUiaWalk;
+                return chain;
             }
         }
-        if (!converted) {
-            // Conversion refused, the walk failed, or it reached the window empty: this
-            // hit's MSAA parent chain is still a candidate (the other anchor may beat it).
-            ConsiderMsaaChain(best, MsaaParentChain(hit, pt, deadline));
-        }
     }
-    return best;
+    return std::nullopt;
 }
 
 // ---- snapshot collection --------------------------------------------------------------------
@@ -813,12 +965,16 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
                            IUIAutomationCondition* all, const RECT& anchorRect, const RECT& hood,
                            POINT pt, std::chrono::steady_clock::time_point deadline,
                            size_t capEntries, const std::atomic<bool>* cancel,
-                           std::vector<SnapshotEntry>& entries) {
-    const auto cancelled = [&] { return cancel && cancel->load(); };
+                           std::vector<SnapshotEntry>& entries,
+                           const std::function<bool()>* abortPred = nullptr) {
+    const auto cancelled = [&] { return (cancel && cancel->load()) || (abortPred && *abortPred && (*abortPred)()); };
     const std::function<void(IUIAutomationElement*, int, int)> visit =
         [&](IUIAutomationElement* cur, int parentIdx, int depth) {
-            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries ||
-                std::chrono::steady_clock::now() >= deadline || cancelled()) {
+            // The first FindAll always runs: it may itself consume the whole
+            // budget, and its already-fetched array must not be thrown away.
+            // Deeper levels stay deadline/abort bounded.
+            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries || cancelled() ||
+                (depth > 0 && std::chrono::steady_clock::now() >= deadline)) {
                 return;
             }
             ComPtr<IUIAutomationElementArray> kids;
@@ -837,7 +993,10 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
             };
             std::vector<Hit> hits;
             for (int i = 0; i < count; ++i) {
-                if ((i & 15) == 0 && (std::chrono::steady_clock::now() >= deadline || cancelled())) {
+                // Cached properties of an already-fetched array are local: scan
+                // it fully even past the deadline so a slow FindAll still yields
+                // its nearest entries (only an abort stops the scan early).
+                if ((i & 15) == 0 && cancelled()) {
                     break;
                 }
                 ComPtr<IUIAutomationElement> kid;
@@ -885,8 +1044,9 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
 void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, const RECT& hood,
                             POINT pt, std::chrono::steady_clock::time_point deadline,
                             size_t capEntries, const std::atomic<bool>* cancel,
-                            std::vector<SnapshotEntry>& entries) {
-    const auto cancelled = [&] { return cancel && cancel->load(); };
+                            std::vector<SnapshotEntry>& entries,
+                            const std::function<bool()>* abortPred = nullptr) {
+    const auto cancelled = [&] { return (cancel && cancel->load()) || (abortPred && *abortPred && (*abortPred)()); };
     const std::function<void(IAccessible*, int, int)> visit =
         [&](IAccessible* acc, int parentIdx, int depth) {
             if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries ||
@@ -1087,13 +1247,6 @@ ElementSnapshot AnchorOnlySnapshot(const ChainCandidate* winner, HWND target, PO
     return snap;
 }
 
-struct UiaQueryResult {
-    std::vector<ElementRect> chain;
-    ElementSnapshot snapshot;
-    AnchorCacheKey anchorKey;
-    bool snapshotCollected = false;
-};
-
 // First-query global point lookup result (thread defined below).
 struct PointLookupState {
     std::atomic<bool> done{false};
@@ -1103,38 +1256,60 @@ struct PointLookupState {
     std::vector<ElementRect> rects;
 };
 
+long EnvMsOr(const wchar_t* name, long fallback, long maxValue) {
+    wchar_t buf[16]{};
+    const DWORD n = ::GetEnvironmentVariableW(name, buf, 16);
+    if (n == 0 || n >= 16) {
+        return fallback;
+    }
+    const long v = std::wcstol(buf, nullptr, 10);
+    return v < 0 ? fallback : (v > maxValue ? maxValue : v);
+}
+
 ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationElement* root, HWND target,
                                 IUIAutomationCacheRequest* cache, IUIAutomationCondition* all, POINT pt,
-                                std::chrono::steady_clock::time_point queryDeadline) {
+                                std::chrono::steady_clock::time_point queryDeadline,
+                                const std::function<bool()>* abortPred = nullptr) {
     const std::vector<ElementRect>* rects = winner ? &winner->rects : nullptr;
     const int anchorIdx = rects ? SnapshotAnchorIndex(*rects) : -1;
     ElementSnapshot snap = AnchorOnlySnapshot(winner, target, pt);
     const RECT anchorRect = snap.entries[0].rect;
+    // Test-only injection: simulate a slow snapshot walk (the e2e interruption
+    // test). Sleeps in slices so a queued real request still cuts it short.
+    const long sleepMs = EnvMsOr(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_SLEEP_MS", 0, 5000);
+    for (long slept = 0; slept < sleepMs; slept += 5) {
+        if (abortPred && *abortPred && (*abortPred)()) {
+            break;
+        }
+        ::Sleep(5);
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto hardDeadline = queryDeadline + kSnapshotDeadlineSlack;
-    if (now > hardDeadline) {
+    if (now > hardDeadline && sleepMs == 0) {
         return snap;  // anchor only: protects the tray's reply timeout on slow chains
     }
-    const auto snapDeadline = (std::min)(now + kSnapshotBudget, hardDeadline);
+    const auto budget = std::chrono::milliseconds(
+        EnvMsOr(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_BUDGET_MS", static_cast<long>(kSnapshotBudget.count()), 10000));
+    const auto snapDeadline = (std::min)(now + budget, hardDeadline);
     const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
     bool triedMsaaAnchor = false;
     if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->uiaElements.size()) &&
         winner->uiaElements[static_cast<size_t>(anchorIdx)] && cache && all) {
         CollectSnapshotViaUia(winner->uiaElements[static_cast<size_t>(anchorIdx)].p, cache, all,
                               anchorRect, hood, pt, snapDeadline, kMaxSnapshotEntries, nullptr,
-                              snap.entries);
+                              snap.entries, abortPred);
     } else if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->msaaElements.size()) &&
                winner->msaaElements[static_cast<size_t>(anchorIdx)]) {
         triedMsaaAnchor = true;
         CollectSnapshotViaMsaa(winner->msaaElements[static_cast<size_t>(anchorIdx)].p, anchorRect,
-                               hood, pt, snapDeadline, kMaxSnapshotEntries, nullptr, snap.entries);
+                               hood, pt, snapDeadline, kMaxSnapshotEntries, nullptr, snap.entries, abortPred);
     } else if (anchorIdx < 0 && winner && !winner->msaaElements.empty() && winner->msaaElements[0]) {
         triedMsaaAnchor = true;
         CollectSnapshotViaMsaa(winner->msaaElements[0].p, anchorRect, hood, pt, snapDeadline,
-                               kMaxSnapshotEntries, nullptr, snap.entries);
+                               kMaxSnapshotEntries, nullptr, snap.entries, abortPred);
     } else if (root && cache && all) {
         CollectSnapshotViaUia(root, cache, all, anchorRect, hood, pt, snapDeadline,
-                              kMaxSnapshotEntries, nullptr, snap.entries);
+                              kMaxSnapshotEntries, nullptr, snap.entries, abortPred);
     }
     // Generic OLEACC anchor objects (classic Win32 panes) often enumerate no children at
     // all. When the MSAA walk found nothing below the anchor, retry from the UIA window
@@ -1145,113 +1320,141 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
         if (fbNow < hardDeadline) {
             const auto fbDeadline = (std::min)(fbNow + kSnapshotBudget, hardDeadline);
             CollectSnapshotViaUia(root, cache, all, anchorRect, hood, pt, fbDeadline,
-                                  kMaxSnapshotEntries, nullptr, snap.entries);
+                                  kMaxSnapshotEntries, nullptr, snap.entries, abortPred);
         }
     }
     return snap;
 }
 
-UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
-                             IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
-                             HWND target, POINT pt,
-                             std::chrono::steady_clock::time_point deadline,
-                             const AnchorCacheKey* lastSent, bool forceSnapshot,
-                             const ProgressFn* progress = nullptr, PointLookupState* pointLookup = nullptr,
-                             std::chrono::steady_clock::time_point pointGraceDeadline =
-                                 std::chrono::steady_clock::time_point{}) {
+// Chain-only phase of a query: everything needed for the first real answer,
+// no snapshot walk. The helper sends this chain at once and collects the
+// snapshot afterwards as its own frame, so the answer never waits for the
+// subtree walk. Order: fast MSAA chains first (early stop when usable, no
+// second anchor walked); the global point lookup only when MSAA did not
+// settle the point; one bounded Chromium retry waiting for focus
+// registration when the result is shallow because the web tree may not exist
+// yet; then the scoped descent, and finally the UIA conversion walk where
+// MSAA cannot describe the point at all.
+struct ChainBuildResult {
+    ChainCandidate winner;
+    bool hasWinner = false;
+    ComPtr<IUIAutomationElement> root;
+    AnchorCacheKey anchorKey;
+    bool retryUsed = false;
+};
+
+ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
+                                IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
+                                HWND target, POINT pt,
+                                std::chrono::steady_clock::time_point deadline,
+                                const ProgressFn* progress = nullptr, PointLookupState* pointLookup = nullptr,
+                                std::chrono::steady_clock::time_point pointGraceDeadline =
+                                    std::chrono::steady_clock::time_point{},
+                                const std::atomic<bool>* regDone = nullptr,
+                                const std::atomic<bool>* regFinished = nullptr,
+                                std::chrono::steady_clock::time_point requestStart =
+                                    std::chrono::steady_clock::time_point{}) {
+    ChainBuildResult result;
     if (progress) {
         (*progress)(kStageWindowLookup);
     }
-    ComPtr<IUIAutomationElement> root;
-    if (FAILED(uia->ElementFromHandle(target, root.put())) || !root) {
-        return {};
+    if (FAILED(uia->ElementFromHandle(target, result.root.put())) || !result.root) {
+        result.anchorKey = ComputeAnchorKey(nullptr, nullptr, target, pt);
+        return result;
     }
+    RECT windowRect{};
+    ::GetWindowRect(target, &windowRect);
+    (void)windowRect;
     std::optional<ChainCandidate> winner;
-    if (!winner) {
-        // Under a covering window (the capture overlay) ElementFromPoint always fails above.
-        // The anchored MSAA hit test finds the innermost element inside the target regardless
-        // of z-order. A chain ending in a control is complete; a region-ending MSAA chain is
-        // compared with the scoped descent below (the last fallback), which can reach deeper
-        // leaves in trees whose MSAA view is coarse (measured: Edge page content, Explorer
-        // tab bar), while the descent alone stays shallow in trees it cannot trigger or
-        // afford to walk (measured: Explorer nav tree items via MSAA, Win32 dialogs).
-        auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline, progress);
-        if (viaMsaa && !viaMsaa->rects.empty() && IsControlElementKind(viaMsaa->rects.back().kind)) {
-            winner = std::move(*viaMsaa);
-        } else {
-            if (progress) {
-                (*progress)(kStageDescent);
-            }
-            DescentState st;
-            st.cache = cache;
-            st.all = all;
-            st.pt = pt;
-            st.deadline = deadline;
-            Descend(root.p, st);
-            ChainCandidate descentCand;
-            descentCand.rects = st.best;
-            descentCand.uiaElements = std::move(st.bestElements);
-            if (viaMsaa && !viaMsaa->rects.empty()) {
-                // The descent wins when it reached a strictly smaller leaf (raw depth alone is
-                // misleading: MSAA parent chains carry window/client duplicate pairs).
-                const long long msaaLeafArea = RectArea(viaMsaa->rects.back().rect);
-                bool descentWins = false;
-                if (!descentCand.rects.empty()) {
-                    const long long descentLeafArea = RectArea(descentCand.rects.back().rect);
-                    descentWins = descentLeafArea < msaaLeafArea ||
-                                  (descentLeafArea == msaaLeafArea &&
-                                   descentCand.rects.size() > viaMsaa->rects.size());
-                }
-                winner = descentWins ? std::move(descentCand) : std::move(*viaMsaa);
-            } else {
-                winner = std::move(descentCand);
-            }
-        }
+    MsaaFastResult fast = QueryChainViaMsaaFast(target, pt, deadline, progress);
+    if (fast.usable && fast.best) {
+        winner = std::move(*fast.best);
     }
-    // First query only: the global point lookup (own thread) wins over the
-    // anchored paths when it succeeded with a non-empty chain, as it did when
-    // it ran synchronously first -- but only inside its grace. A lookup stuck
-    // on a hung desktop provider is abandoned here; its thread finishes alone.
-    if (pointLookup != nullptr) {
-        while (!pointLookup->done.load() && std::chrono::steady_clock::now() < pointGraceDeadline) {
+    const auto takePointLookup = [&]() {
+        if (winner || pointLookup == nullptr || !pointLookup->done.load()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(pointLookup->mutex);
+        if (pointLookup->succeeded && !pointLookup->rects.empty()) {
+            ChainCandidate fromPoint;
+            fromPoint.rects = pointLookup->rects;
+            fromPoint.source = kSrcPoint;
+            winner = std::move(fromPoint);
+        }
+    };
+    if (!winner && pointLookup != nullptr) {
+        // Only an unsettled answer waits for the global lookup (bounded grace);
+        // a complete MSAA answer above never waits at all.
+        while (!pointLookup->done.load() && std::chrono::steady_clock::now() < pointGraceDeadline &&
+               std::chrono::steady_clock::now() < deadline) {
             ::Sleep(5);
         }
-        if (pointLookup->done.load()) {
-            std::lock_guard<std::mutex> lock(pointLookup->mutex);
-            if (pointLookup->succeeded && !pointLookup->rects.empty()) {
-                ChainCandidate fromPoint;
-                fromPoint.rects = pointLookup->rects;
-                winner = std::move(fromPoint);
+        takePointLookup();
+    }
+    if (!winner && regDone != nullptr && !regDone->load() && IsChromiumWindow(target, pt)) {
+        // Shallow Chromium result while focus registration is still pending:
+        // the web accessibility tree may simply not exist yet. Wait bounded
+        // (inside the tray's ~400 ms interim timing from the request) for
+        // registration, then retry the fast MSAA path once.
+        const auto waitDeadline =
+            (std::min)(requestStart + std::chrono::milliseconds(400), deadline);
+        while (std::chrono::steady_clock::now() < waitDeadline && !regDone->load() &&
+               !(regFinished && regFinished->load())) {
+            ::Sleep(5);
+        }
+        if (regDone->load() && std::chrono::steady_clock::now() < deadline) {
+            result.retryUsed = true;
+            MsaaFastResult retry = QueryChainViaMsaaFast(target, pt, deadline, progress);
+            if (retry.usable && retry.best) {
+                winner = std::move(*retry.best);
+            } else if (retry.best && !fast.best) {
+                fast = std::move(retry);
             }
         }
+        takePointLookup();
     }
-    UiaQueryResult result;
-    if (winner) {
-        result.chain = winner->rects;
-    }
-    result.anchorKey = ComputeAnchorKey(winner ? &*winner : nullptr, root.p, target, pt);
-    // Skip the subtree walk (~40-70 ms) when the anchor is the one last sent, the tray did
-    // not ask for a fresh snapshot, and this point lies in the neighbourhood the sent
-    // snapshot was collected around: the tray keeps that snapshot (an anchor-only reply
-    // never replaces it), and a far move re-collects around the new point instead. The
-    // tray forces re-collection after it drops the snapshot (window change, desktop gap,
-    // new overlay session is a new helper anyway) via kWireRequestWantSnapshot.
-    const bool sameAnchor = lastSent != nullptr && AnchorKeysEqual(*lastSent, result.anchorKey);
-    const RECT collectedHood =
-        SnapshotNeighbourhood(lastSent ? lastSent->collectPt : pt, result.anchorKey.anchorRect);
-    const bool inCollectedHood =
-        sameAnchor && lastSent->hasCollectPt && ::PtInRect(&collectedHood, pt) != FALSE;
-    if (!forceSnapshot && inCollectedHood) {
-        result.snapshot = AnchorOnlySnapshot(winner ? &*winner : nullptr, target, pt);
-        result.snapshotCollected = false;
-    } else {
+    if (!winner) {
         if (progress) {
-            (*progress)(kStageSnapshotWalk);
+            (*progress)(kStageDescent);
         }
-        result.snapshot =
-            CollectSnapshot(winner ? &*winner : nullptr, root.p, target, cache, all, pt, deadline);
-        result.snapshotCollected = true;
+        DescentState st;
+        st.cache = cache;
+        st.all = all;
+        st.pt = pt;
+        st.deadline = deadline;
+        Descend(result.root.p, st);
+        ChainCandidate descentCand;
+        descentCand.rects = st.best;
+        descentCand.uiaElements = std::move(st.bestElements);
+        descentCand.source = kSrcDescent;
+        if (fast.best && !fast.best->rects.empty() && !descentCand.rects.empty()) {
+            // The descent wins when it reached a strictly smaller leaf (raw
+            // depth alone is misleading: MSAA chains carry duplicate pairs).
+            const long long fastLeafArea = RectArea(fast.best->rects.back().rect);
+            const long long descentLeafArea = RectArea(descentCand.rects.back().rect);
+            const bool descentWins = descentLeafArea < fastLeafArea ||
+                                     (descentLeafArea == fastLeafArea &&
+                                      descentCand.rects.size() > fast.best->rects.size());
+            winner = descentWins ? std::move(descentCand) : std::move(*fast.best);
+        } else if (fast.best && !fast.best->rects.empty()) {
+            winner = std::move(*fast.best);
+        } else if (!descentCand.rects.empty()) {
+            winner = std::move(descentCand);
+        }
     }
+    if (!winner) {
+        if (auto converted = QueryChainViaUiaConversion(uia, walker, cache, result.root.p, target, pt,
+                                                        deadline, fast.hits, progress)) {
+            winner = std::move(*converted);
+        }
+    }
+    takePointLookup();
+    if (winner && !winner->rects.empty()) {
+        result.winner = std::move(*winner);
+        result.hasWinner = true;
+    }
+    result.anchorKey =
+        ComputeAnchorKey(result.hasWinner ? &result.winner : nullptr, result.root.p, target, pt);
     return result;
 }
 
@@ -1422,7 +1625,8 @@ struct OutFrames {
     // snapshot is truncated to the tag's entry cap; a real answer whose anchor fell
     // outside the truncated chain sends no snapshot (the tray keeps its previous one).
     bool Write(uint32_t tag, HWND hwnd, const std::vector<ElementRect>& chain,
-               const ElementSnapshot& snapshotIn, int32_t anchorIndex) {
+               const ElementSnapshot& snapshotIn, int32_t anchorIndex, uint32_t chainMs = 0,
+               uint32_t helperStartMs = 0, uint32_t source = 0, uint32_t flags = 0) {
         ElementSnapshot snapshot = snapshotIn;
         const size_t cap = IsPrefetchSnapshotTag(tag) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
         if (snapshot.entries.size() > cap) {
@@ -1449,6 +1653,10 @@ struct OutFrames {
         header.anchorIndex = anchorIndex;
         header.reserved = tag;
         header.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        header.chainMs = chainMs;
+        header.helperStartMs = helperStartMs;
+        header.source = source;
+        header.flags = flags;
         std::lock_guard<std::mutex> lock(mutex);
         return WriteExact(out, &header, sizeof(header)) &&
                (wire.empty() ||
@@ -1847,8 +2055,14 @@ WalkState AdvancePrefetchWalk(const UiaSession& s, PrefetchWalk& w,
             CollectSnapshotViaMsaa(acc.p, w.job.rect, w.job.rect, w.insidePt, deadline,
                                    kMaxPrefetchSnapshotEntries, cancel, w.snap.entries);
             if (cancelled()) {
-                w.snap.entries.resize(1);  // drop the interrupted walk, retry on resume
-                ++w.msaaAttempts;
+                // Keep what was already fetched (nearest first): mark the
+                // containers unexpanded instead of throwing the walk away.
+                for (size_t i = 1; i < w.snap.entries.size(); ++i) {
+                    if (IsRegionElementKind(w.snap.entries[i].kind)) {
+                        w.snap.entries[i].frontier = true;
+                    }
+                }
+                w.msaaAttempts = kMaxPrefetchMsaaAttempts;
                 return WalkState::Cut;
             }
             // A deadline- or cap-truncated MSAA walk does not say which containers
@@ -2001,90 +2215,142 @@ void HelperLoop(HANDLE in, HANDLE out) {
         if (pauseCtrl) {
             pauseCtrl->BeginReal();
         }
-        UiaQueryResult query;
+        // Real answer first, snapshot afterwards. A queued real request
+        // interrupts the snapshot walk between cross-process calls (peeked
+        // without consuming; a prefetch batch does not interrupt).
+        const auto realRequestPending = [&in]() {
+            WireRequest peeked{};
+            DWORD avail = 0;
+            if (!::PeekNamedPipe(in, &peeked, sizeof(peeked), nullptr, &avail, nullptr) ||
+                avail < sizeof(WireRequest) || peeked.magic != kWireMagic) {
+                return false;
+            }
+            return (peeked.reserved & kWireRequestPrefetchBatch) == 0;
+        };
+        const std::function<bool()> abortSnapshot = [&realRequestPending]() {
+            return realRequestPending();
+        };
+        ChainBuildResult chainResult;
+        const HWND reqHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd));
+        const POINT reqPt{req.x, req.y};
+        const auto requestStart = std::chrono::steady_clock::now();
         if (session.Usable()) {
-            const auto requestStart = std::chrono::steady_clock::now();
-            const HWND targetHwnd0 = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd));
-            ProgressFn progress0 = [&frames, requestStart, targetHwnd0](uint32_t stage) {
+            ProgressFn progress0 = [&frames, requestStart, reqHwnd](uint32_t stage) {
                 frames->WriteProgress(
                     stage,
                     static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                               std::chrono::steady_clock::now() - requestStart)
                                               .count()),
-                    targetHwnd0);
+                    reqHwnd);
             };
             // First query only: start the global point lookup on its own
-            // thread now (it waits for registration itself), so it runs
-            // concurrently with the registration grace and the anchored paths.
+            // thread now (it waits for registration itself), concurrently with
+            // the anchored paths. It is consulted only when the anchored
+            // answer is not already complete, and never waited on otherwise.
             const bool usePointLookup = !firstRealQueryServed;
             if (usePointLookup) {
                 pointState = std::make_shared<PointLookupState>();
                 try {
-                    std::thread(PointLookupMain, pointState, targetHwnd0, POINT{req.x, req.y}, regState,
-                                progress0, frames)
+                    std::thread(PointLookupMain, pointState, reqHwnd, reqPt, regState, progress0, frames)
                         .detach();
                 } catch (...) {
                     pointState->done.store(true);
                     pointState->finished.store(true);
                 }
             }
-            // First query of the session only: give the registration thread a
-            // short bounded grace to finish before querying. On a healthy
-            // desktop registration takes tens of ms and Chromium builds its
-            // web accessibility tree in response to it, so querying first
-            // would return an empty/shallow Chromium chain; waiting for the
-            // thread (bounded, never for its full duration) reproduces the old
-            // synchronous ordering when it is healthy, while a blocked
-            // registration delays the answer by at most the grace, never by
-            // the block. Later queries never wait.
-            if (!firstRealQueryServed) {
-                for (int waited = 0; waited < 120 && !regState->done.load() && !regState->finished.load();
-                     waited += 5) {
-                    ::Sleep(5);
-                }
-            }
             firstRealQueryServed = true;
-            const auto queryStart = std::chrono::steady_clock::now();
-            const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd));
-            ProgressFn progress = [&frames, queryStart, targetHwnd](uint32_t stage) {
+            // No fixed wait for focus registration: query at once. A shallow
+            // Chromium result retries after registration inside BuildChainOnly.
+            ProgressFn progress = [&frames, requestStart, reqHwnd](uint32_t stage) {
                 frames->WriteProgress(
                     stage,
                     static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                              std::chrono::steady_clock::now() - queryStart)
+                                              std::chrono::steady_clock::now() - requestStart)
                                               .count()),
-                    targetHwnd);
+                    reqHwnd);
             };
-            query = QueryUiaChain(session.uia.p, session.cache.p, session.all.p,
-                                  session.walker ? session.walker.p : nullptr,
-                                  targetHwnd,
-                                  POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget,
-                                  lastSent.valid ? &lastSent : nullptr,
-                                  (req.reserved & kWireRequestWantSnapshot) != 0, &progress,
-                                  usePointLookup ? pointState.get() : nullptr,
-                                  requestStart + std::chrono::milliseconds(180));
-            if (query.anchorKey.valid) {
-                if (query.snapshotCollected) {
-                    lastSent = query.anchorKey;
-                    lastSent.hasCollectPt = true;
-                    lastSent.collectPt = POINT{req.x, req.y};
-                } else if (!AnchorKeysEqual(lastSent, query.anchorKey)) {
-                    lastSent = query.anchorKey;  // no collect point until a real walk sends one
-                }
-                // Skipped re-collection with the same key: keep the original collect point.
-            }
+            chainResult = BuildChainOnly(session.uia.p, session.cache.p, session.all.p,
+                                         session.walker ? session.walker.p : nullptr, reqHwnd, reqPt,
+                                         requestStart + kQueryBudget, &progress,
+                                         usePointLookup ? pointState.get() : nullptr,
+                                         requestStart + std::chrono::milliseconds(180), &regState->done,
+                                         &regState->finished, requestStart);
         }
-        std::vector<ElementRect>& elements = query.chain;
+        const uint32_t chainMs = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                  requestStart)
+                .count());
+        const uint32_t helperStartMs = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(requestStart - helperStart).count());
+        const uint32_t source = chainResult.hasWinner ? chainResult.winner.source : kSrcNone;
+        const uint32_t flags = chainResult.retryUsed ? kWireFlagRetry : 0;
+        std::vector<ElementRect> elements =
+            chainResult.hasWinner ? chainResult.winner.rects : std::vector<ElementRect>{};
         const int anchorIndex = SnapshotAnchorIndex(elements);
         if (elements.size() > kMaxWireRects) {
             elements.resize(kMaxWireRects);
         }
-        if (!frames->Write(kWireReplyReal, reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
-                           elements, query.snapshot, anchorIndex)) {
+        if (!frames->Write(kWireReplyReal, reqHwnd, elements, ElementSnapshot{}, anchorIndex, chainMs,
+                           helperStartMs, source, flags)) {
             break;
         }
         // Reply written: the idle gap for resuming prefetch runs from here.
         if (pauseCtrl) {
             pauseCtrl->EndReal();
+        }
+        if (!chainResult.root) {
+            continue;  // no window element: no snapshot to collect
+        }
+        // Snapshot skip rule (unchanged): same anchor, tray did not force a
+        // fresh snapshot, point inside the collected neighbourhood.
+        const bool forceSnapshot = (req.reserved & kWireRequestWantSnapshot) != 0;
+        const bool sameAnchor =
+            lastSent.valid && AnchorKeysEqual(lastSent, chainResult.anchorKey);
+        const RECT collectedHood =
+            SnapshotNeighbourhood(lastSent.valid ? lastSent.collectPt : reqPt,
+                                  chainResult.anchorKey.anchorRect);
+        const bool inCollectedHood =
+            sameAnchor && lastSent.hasCollectPt && ::PtInRect(&collectedHood, reqPt) != FALSE;
+        if (!forceSnapshot && inCollectedHood) {
+            continue;  // tray keeps its previous snapshot; send no frame
+        }
+        if (abortSnapshot()) {
+            // A newer real request is already queued: serve it next instead of
+            // collecting a snapshot the cursor has left behind.
+            if (chainResult.anchorKey.valid && !AnchorKeysEqual(lastSent, chainResult.anchorKey)) {
+                lastSent = chainResult.anchorKey;
+            }
+            continue;
+        }
+        {
+            frames->WriteProgress(kStageSnapshotWalk,
+                                  static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                            std::chrono::steady_clock::now() - requestStart)
+                                                            .count()),
+                                  reqHwnd);
+        }
+        const auto snapStart = std::chrono::steady_clock::now();
+        ElementSnapshot snapshot = CollectSnapshot(chainResult.hasWinner ? &chainResult.winner : nullptr,
+                                                   chainResult.root.p, reqHwnd, session.cache.p,
+                                                   session.all.p, reqPt, requestStart + kQueryBudget,
+                                                   &abortSnapshot);
+        const uint32_t snapMs = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - snapStart)
+                .count());
+        std::vector<ElementRect> anchorPath = chainResult.anchorKey.anchorPath;
+        if (anchorPath.size() > kMaxWireRects) {
+            anchorPath.resize(kMaxWireRects);
+        }
+        const int32_t snapAnchorIndex =
+            anchorPath.empty() ? -1 : static_cast<int32_t>(anchorPath.size()) - 1;
+        if (!frames->Write(kWireReplySnapshot, reqHwnd, anchorPath, snapshot, snapAnchorIndex, snapMs,
+                           helperStartMs, source, flags)) {
+            break;
+        }
+        if (chainResult.anchorKey.valid) {
+            lastSent = chainResult.anchorKey;
+            lastSent.hasCollectPt = true;
+            lastSent.collectPt = reqPt;
         }
     }
 
@@ -2323,6 +2589,10 @@ struct HelperFrame {
     bool isProgress = false;
     uint32_t stage = 0;
     uint32_t progressElapsedMs = 0;
+    uint32_t chainMs = 0;
+    uint32_t helperStartMs = 0;
+    uint32_t source = 0;
+    uint32_t flags = 0;
 };
 
 // Buffered reader for the overlapped reply pipe. Frames arrive as a stream (a real
@@ -2402,7 +2672,8 @@ public:
         }
         const size_t snapCap =
             IsPrefetchSnapshotTag(header.reserved) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
-        if (header.reserved > kWireReplyPrefetchPartial || header.chainCount > kMaxWireRects ||
+        if ((header.reserved > kWireReplyPrefetchPartial && header.reserved != kWireReplySnapshot) ||
+            header.chainCount > kMaxWireRects ||
             header.snapshotCount > snapCap ||
             (header.reserved == kWireReplyPrefetchEnd && (header.chainCount > 0 || header.snapshotCount > 0))) {
             malformed = true;
@@ -2422,6 +2693,10 @@ public:
         frame.tag = header.reserved;
         frame.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(header.hwnd));
         frame.anchorIndex = header.anchorIndex;
+        frame.chainMs = header.chainMs;
+        frame.helperStartMs = header.helperStartMs;
+        frame.source = header.source;
+        frame.flags = header.flags;
         frame.elements.reserve(header.chainCount);
         for (uint32_t i = 0; i < header.chainCount; ++i) {
             frame.elements.push_back(ElementRect{wire[i].rc, KindFromWire(wire[i].kind)});
@@ -2605,6 +2880,14 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     // below and demultiplexed during real reads; the overlay caches them as usual.
     bool framesOutstanding = false;
     HWND lastHwnd = nullptr;
+    // First-answer / first-snapshot diagnostics, once per probe session (one
+    // capture): logged when the first real answer and its snapshot frame land.
+    bool firstAnswerLogged = false;
+    bool snapshotLogged = false;
+    // A real answer was delivered; its snapshot frame may follow. The idle
+    // drain keeps reading until it lands or this deadline passes (the helper
+    // sends no frame at all when it skips re-collection for an unchanged anchor).
+    std::chrono::steady_clock::time_point snapshotPendingUntil{};
 
     const auto ensureHelper = [&]() {
         if (!helperTried) {
@@ -2659,6 +2942,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         session.Close();
         reader.Reset(nullptr);
         framesOutstanding = false;
+        snapshotPendingUntil = {};
     };
     const auto deliver = [&](ElementProbeResult res) {
         HWND notify = nullptr;
@@ -2698,6 +2982,44 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         framesOutstanding = false;
         ElementProbeResult res;
         res.isPrefetchEnd = true;
+        deliver(std::move(res));
+    };
+    // Late snapshot frame for a delivered real answer. An anchor-only snapshot
+    // is Win32-filled locally when it provably describes the same subtree (the
+    // old answer-time fill, now on the snapshot frame so the answer itself
+    // never waits for it). The overlay only stores it; it never moves the
+    // shown highlight.
+    const auto deliverSnapshotFrame = [&](const HelperFrame& frame, POINT knownPt) {
+        snapshotPendingUntil = {};
+        ElementProbeResult res;
+        res.isSnapshotFrame = true;
+        res.hwnd = frame.hwnd;
+        res.point = knownPt;
+        res.snapshot = frame.snapshot;
+        res.source = frame.source;
+        res.chainMs = frame.chainMs;
+        res.helperStartMs = frame.helperStartMs;
+        res.retryUsed = (frame.flags & kWireFlagRetry) != 0;
+        if (res.snapshot.entries.size() < 2 && res.hwnd && !res.snapshot.anchorPath.empty()) {
+            POINT pt = knownPt;
+            if (pt.x == 0 && pt.y == 0 && !res.snapshot.entries.empty()) {
+                const RECT& a = res.snapshot.entries[0].rect;
+                pt = POINT{(a.left + a.right) / 2, (a.top + a.bottom) / 2};
+            }
+            ElementSnapshot winSnap = BuildWin32Snapshot(res.hwnd, pt, frame.elements);
+            bool anchorMatches = !winSnap.anchorPath.empty() &&
+                                 ::EqualRect(&winSnap.anchorPath.back().rect,
+                                             &res.snapshot.anchorPath.back().rect) != FALSE;
+            if (winSnap.entries.size() >= 2 && anchorMatches) {
+                res.snapshot = std::move(winSnap);
+            }
+        }
+        if (!snapshotLogged) {
+            snapshotLogged = true;
+            LogInfo(L"probe", L"element snapshot: " + std::to_wstring(frame.chainMs) +
+                                  L" ms, entries=" +
+                                  std::to_wstring(res.snapshot.entries.size()));
+        }
         deliver(std::move(res));
     };
     // Takes the pending real request (adjusting the fresh-snapshot rule) or nullopt.
@@ -2779,9 +3101,33 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                         deliverEndFrame();
                         continue;
                     }
+                    if (frame.tag == kWireReplySnapshot) {
+                        // The previous answer's late snapshot, interrupted or not.
+                        deliverSnapshotFrame(frame, req.pt);
+                        continue;
+                    }
                     session.firstReplyDone = true;
                     res.elements = std::move(frame.elements);
-                    res.snapshot = std::move(frame.snapshot);
+                    res.source = frame.source;
+                    res.chainMs = frame.chainMs;
+                    res.helperStartMs = frame.helperStartMs;
+                    res.retryUsed = (frame.flags & kWireFlagRetry) != 0;
+                    if (!firstAnswerLogged) {
+                        firstAnswerLogged = true;
+                        const long long totalMs = static_cast<long long>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - requestStart)
+                                .count());
+                        LogInfo(L"probe", L"first element answer: total=" + std::to_wstring(totalMs) +
+                                              L" ms, helperStart=" +
+                                              std::to_wstring(frame.helperStartMs) +
+                                              L" ms, source=" + SourceName(frame.source) +
+                                              L", chain=" + std::to_wstring(frame.chainMs) +
+                                              L" ms, levels=" +
+                                              std::to_wstring(res.elements.size()) +
+                                              L", retry=" + std::to_wstring(res.retryUsed ? 1 : 0) +
+                                              L", snapshot=pending");
+                    }
                     answered = true;
                     break;
                 }
@@ -2807,28 +3153,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             }
             return;
         }
-        if (answered && res.snapshot.entries.size() < 2 && !res.snapshot.anchorPath.empty()) {
-            // Classic Win32 anchors often enumerate no MSAA children (measured: the
-            // helper snapshot stays anchor-only while its UIA retry also times out).
-            // Fall back to the local Win32 descendant snapshot when it provably
-            // describes the same subtree: either the anchor rectangles are exactly
-            // equal, or the Win32 walk is window-anchored and its deepest entry at
-            // the query point is exactly the helper chain's leaf rectangle (the
-            // leaf is a real child window, as in classic dialogs).
-            ElementSnapshot winSnap = BuildWin32Snapshot(req.hwnd, req.pt, res.elements);
-            bool anchorMatches = !winSnap.anchorPath.empty() &&
-                                 ::EqualRect(&winSnap.anchorPath.back().rect,
-                                             &res.snapshot.anchorPath.back().rect) != FALSE;
-            bool leafMatches = false;
-            if (winSnap.anchorPath.empty() && !res.elements.empty()) {
-                const int best = FindSnapshotEntryAt(winSnap, req.pt);
-                leafMatches = best >= 0 &&
-                              ::EqualRect(&winSnap.entries[static_cast<size_t>(best)].rect,
-                                          &res.elements.back().rect) != FALSE;
-            }
-            if (winSnap.entries.size() >= 2 && (anchorMatches || leafMatches)) {
-                res.snapshot = std::move(winSnap);
-            }
+        if (answered) {
+            // The snapshot follows as its own frame; keep draining for it while idle.
+            snapshotPendingUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
         }
         if (res.elements.empty()) {
             res.elements = QueryWin32ChildChain(req.hwnd, req.pt);
@@ -2912,6 +3239,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             } else if (frame.tag == kWireReplyPrefetchEnd) {
                 deliverEndFrame();
                 return;
+            } else if (frame.tag == kWireReplySnapshot) {
+                deliverSnapshotFrame(frame, POINT{});
             } else {
                 // A real answer with no request outstanding cannot happen (real
                 // frames only follow real requests); deliver it rather than lose it.
@@ -2935,7 +3264,12 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             // preempted) the wait is bounded so late frames drain even while idle;
             // real/prefetch requests still wake it immediately. Without outstanding
             // frames the worker sleeps until signalled (no idle polling).
-            if (framesOutstanding) {
+            const bool snapPending = snapshotPendingUntil.time_since_epoch().count() != 0 &&
+                                     std::chrono::steady_clock::now() < snapshotPendingUntil;
+            if (!snapPending) {
+                snapshotPendingUntil = {};
+            }
+            if (framesOutstanding || snapPending) {
                 st->cv.wait_for(lock, std::chrono::milliseconds(30), [&] {
                     return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
                 });
@@ -2953,7 +3287,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 batch = std::move(*st->pendingPrefetch);
                 st->pendingPrefetch.reset();
                 st->prefetchRequested.store(false);
-            } else if (framesOutstanding) {
+            } else if (framesOutstanding || snapPending) {
                 drain = true;
             }
         }
@@ -2977,6 +3311,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                     deliverPrefetchFrame(frame);
                 } else if (frame.tag == kWireReplyPrefetchEnd) {
                     deliverEndFrame();
+                } else if (frame.tag == kWireReplySnapshot) {
+                    deliverSnapshotFrame(frame, POINT{});
                 } else {
                     ElementProbeResult res;
                     res.hwnd = frame.hwnd;
@@ -3147,3 +3483,4 @@ bool ElementProbe::IsRunning() const noexcept {
 }
 
 }  // namespace pellic
+

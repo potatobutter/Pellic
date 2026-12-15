@@ -2268,6 +2268,34 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         }
         return false;
     }
+    if (res.isSnapshotFrame) {
+        // Late snapshot for an already-applied answer: store it for later moves
+        // only when it still belongs to the current window and that answer's
+        // anchor. It never moves or resizes the highlight being shown while
+        // the cursor is still (no repaint, no re-resolve here).
+        if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty() ||
+            res.snapshot.entries.size() < 2) {
+            return false;
+        }
+        const SnapshotEntry& anchor = res.snapshot.entries[0];
+        bool anchorOk = hasLastAnswerAnchor_ && anchor.kind == lastAnswerAnchorKind_ &&
+                        ::EqualRect(&anchor.rect, &lastAnswerAnchorRect_) != FALSE;
+        if (!anchorOk && !res.snapshot.anchorPath.empty()) {
+            const ElementRect& pathAnchor = res.snapshot.anchorPath.back();
+            anchorOk = hasLastAnswerAnchor_ && pathAnchor.kind == lastAnswerAnchorKind_ &&
+                       ::EqualRect(&pathAnchor.rect, &lastAnswerAnchorRect_) != FALSE;
+        }
+        if (!anchorOk) {
+            return false;
+        }
+        snapshot_ = res.snapshot;
+        snapshotHwnd_ = chainHwnd_;
+        const int winIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+        if (!prefetchCache_.Contains(chainHwnd_)) {
+            prefetchCache_.Put(chainHwnd_, chain_[static_cast<size_t>(winIdx)].rect, snapshot_);
+        }
+        return false;
+    }
     if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return false;
     }
@@ -2328,6 +2356,18 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     }
     chain_ = std::move(next);
     chainHasDisplay_ = nextHasDisplay;
+    // Remember this answer's anchor for matching its late snapshot frame.
+    {
+        const int anchorIdx = SnapshotAnchorIndex(res.elements);
+        if (anchorIdx >= 0 && anchorIdx < static_cast<int>(res.elements.size())) {
+            lastAnswerAnchorRect_ = res.elements[static_cast<size_t>(anchorIdx)].rect;
+            lastAnswerAnchorKind_ = res.elements[static_cast<size_t>(anchorIdx)].kind;
+        } else {
+            lastAnswerAnchorRect_ = windowRect;
+            lastAnswerAnchorKind_ = ElementKind::Window;
+        }
+        hasLastAnswerAnchor_ = true;
+    }
     // Keep the answer's snapshot for instant local sibling hit-testing on later moves;
     // an answer with none (or only the anchor) leaves the previous snapshot in place.
     if (res.snapshot.entries.size() >= 2) {

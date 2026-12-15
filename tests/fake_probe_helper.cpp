@@ -51,6 +51,7 @@ constexpr uint32_t kWireRequestPrefetchBatch = 2;
 constexpr uint32_t kWireReplyReal = 0;
 constexpr uint32_t kWireReplyPrefetch = 1;
 constexpr uint32_t kWireReplyPrefetchEnd = 2;
+constexpr uint32_t kWireReplySnapshot = 5;
 // Mirrors of the real helper's pause/resume constants (see element_probe.cpp).
 constexpr auto kResumeIdleGap = std::chrono::milliseconds(40);
 constexpr auto kResumeMaxIdleGap = std::chrono::milliseconds(320);
@@ -76,6 +77,10 @@ struct WireReplyHeader {
     int32_t anchorIndex = -1;
     uint32_t reserved = 0;
     uint64_t hwnd = 0;
+    uint32_t chainMs = 0;
+    uint32_t helperStartMs = 0;
+    uint32_t source = 0;
+    uint32_t flags = 0;
 };
 struct WireSnapshotElement {
     RECT rc{};
@@ -140,11 +145,11 @@ bool WriteExact(HANDLE h, const void* buf, DWORD size) {
 std::mutex g_writeMutex;
 
 bool WriteFrame(HANDLE out, uint32_t tag, uint64_t hwnd, const WireElement* chain, uint32_t chainCount,
-                const WireSnapshotElement* snap, uint32_t snapCount) {
+                const WireSnapshotElement* snap, uint32_t snapCount, int32_t anchorIndex = -1) {
     WireReplyHeader header;
     header.chainCount = chainCount;
     header.snapshotCount = snapCount;
-    header.anchorIndex = -1;
+    header.anchorIndex = anchorIndex;
     header.reserved = tag;
     header.hwnd = hwnd;
     std::lock_guard<std::mutex> lock(g_writeMutex);
@@ -480,6 +485,20 @@ int wmain() {
         el.kind = 2;  // ElementKind::Pane
         if (!WriteFrame(out, kWireReplyReal, req.hwnd, &el, 1, nullptr, 0)) {
             break;
+        }
+        if (modeStr == L"slow-snapshot") {
+            // Real answer already sent; the snapshot frame lags 700 ms behind.
+            ::Sleep(700);
+            WireSnapshotElement entries[2];
+            entries[0].rc = el.rc;
+            entries[0].kind = 2;
+            entries[0].parent = -1;
+            entries[1].rc = RECT{req.x - 2, req.y - 2, req.x + 2, req.y + 2};
+            entries[1].kind = 2;
+            entries[1].parent = 0;
+            if (!WriteFrame(out, kWireReplySnapshot, req.hwnd, &el, 1, entries, 2, 0)) {
+                break;
+            }
         }
     }
     return 0;
