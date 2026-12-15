@@ -24,6 +24,7 @@
 #include "core/settings.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
+#include "core/ui_text.h"
 #include "core/window_snap.h"
 #include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
@@ -78,6 +79,13 @@ std::filesystem::path GetExeDir() {
         return std::filesystem::path(exePath).parent_path();
     }
     return std::filesystem::current_path();
+}
+
+// Screenshot name for `base` ("gallery", "settings", ...): English renders get an "_en"
+// suffix so both languages sit side by side in build/e2e_screenshots.
+std::wstring ScreenshotName(const wchar_t* base, pellic::UiLanguage language) {
+    return std::wstring(base) +
+           (language == pellic::UiLanguage::English ? L"_en" : L"") + L".png";
 }
 
 std::filesystem::path ParseScreenshotsDir() {
@@ -2441,8 +2449,11 @@ void TestPrefetchPartialSnapshotFallsBack(HINSTANCE hInst) {
 void TestGalleryWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
-    const std::filesystem::path& screenshotsDir) {
-    std::printf("Running TestGalleryWindowLiveE2E...\n");
+    const std::filesystem::path& screenshotsDir,
+    pellic::UiLanguage language) {
+    std::printf("Running TestGalleryWindowLiveE2E (%s)...\n",
+                language == pellic::UiLanguage::English ? "en" : "ja");
+    pellic::SetUiLanguageOverrideForTest(language);
     ASSERT_EQ(seededPaths.size(), size_t{6});
 
     pellic::GalleryWindow gallery;
@@ -2519,7 +2530,7 @@ void TestGalleryWindowLiveE2E(
         ASSERT_EQ(selected[1], seededPaths[5]);
     }
 
-    const std::wstring galleryPng = (screenshotsDir / L"gallery.png").wstring();
+    const std::wstring galleryPng = (screenshotsDir / ScreenshotName(L"gallery", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, galleryPng));
     ASSERT_TRUE(std::filesystem::exists(galleryPng));
 
@@ -2983,8 +2994,11 @@ void TestGalleryHideWithPosterInFlight(HINSTANCE hInst, const std::filesystem::p
 void TestEditorWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
-    const std::filesystem::path& screenshotsDir) {
-    std::printf("Running TestEditorWindowLiveE2E...\n");
+    const std::filesystem::path& screenshotsDir,
+    pellic::UiLanguage language) {
+    std::printf("Running TestEditorWindowLiveE2E (%s)...\n",
+                language == pellic::UiLanguage::English ? "en" : "ja");
+    pellic::SetUiLanguageOverrideForTest(language);
     const std::wstring targetPath = seededPaths[0];
 
     std::vector<uint8_t> beforeBytes;
@@ -3075,7 +3089,7 @@ void TestEditorWindowLiveE2E(
         POINT{clientW / 2 - 40, tbH + (clientH - tbH) / 2 - 30});
     ASSERT_TRUE(getWindowTitle().find(L'\u2022') == std::wstring::npos);
 
-    const std::wstring previewPng = (screenshotsDir / L"editor_preview.png").wstring();
+    const std::wstring previewPng = (screenshotsDir / ScreenshotName(L"editor_preview", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, previewPng));
     ASSERT_TRUE(std::filesystem::exists(previewPng));
 
@@ -3218,7 +3232,7 @@ void TestEditorWindowLiveE2E(
         ::GetWindowTextW(textEdit, buf, static_cast<int>(std::size(buf)));
         ASSERT_TRUE(std::wstring(buf) == L"Pellic\r\nOK");
     }
-    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, (screenshotsDir / L"editor_text.png").wstring()));
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, (screenshotsDir / ScreenshotName(L"editor_text", language)).wstring()));
     pressEnter(false);
     ASSERT_TRUE(!::IsWindow(textEdit));
     ASSERT_TRUE(redPixelsIn(250, 236, 330, 258) > 20);
@@ -3239,7 +3253,7 @@ void TestEditorWindowLiveE2E(
     }
 
     PumpMessages(30);
-    const std::wstring editorPng = (screenshotsDir / L"editor.png").wstring();
+    const std::wstring editorPng = (screenshotsDir / ScreenshotName(L"editor", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, editorPng));
     ASSERT_TRUE(std::filesystem::exists(editorPng));
 
@@ -3305,8 +3319,13 @@ void TestEditorWindowLiveE2E(
     ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
 }
 
-void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& screenshotsDir) {
-    std::printf("Running TestSettingsWindowLiveE2E...\n");
+void TestSettingsWindowLiveE2E(
+    HINSTANCE hInst,
+    const std::filesystem::path& screenshotsDir,
+    pellic::UiLanguage language) {
+    std::printf("Running TestSettingsWindowLiveE2E (%s)...\n",
+                language == pellic::UiLanguage::English ? "en" : "ja");
+    pellic::SetUiLanguageOverrideForTest(language);
     pellic::SettingsWindow settingsWnd;
     int changedCount = 0;
     pellic::AppSettings lastSettings{};
@@ -3328,7 +3347,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
     PumpMessages(60);
 
-    const std::wstring settingsPng = (screenshotsDir / L"settings.png").wstring();
+    const std::wstring settingsPng = (screenshotsDir / ScreenshotName(L"settings", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, settingsPng));
     ASSERT_TRUE(std::filesystem::exists(settingsPng));
 
@@ -3423,7 +3442,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     clickRowToggle(1);
     ASSERT_EQ(changedCount, 1);
     ASSERT_TRUE(!lastSettings.galleryAutoShow);
-    const std::wstring galleryOffPng = (screenshotsDir / L"settings_gallery_auto_show_off.png").wstring();
+    const std::wstring galleryOffPng = (screenshotsDir / ScreenshotName(L"settings_gallery_auto_show_off", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, galleryOffPng));
     ASSERT_TRUE(std::filesystem::exists(galleryOffPng));
     clickAt(trackLeft + inset + segW / 2, row2Cy);
@@ -3507,7 +3526,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
 
     // End key: the last hotkey row must be reachable at the bottom.
     scrollToBottom();
-    const std::wstring scrolledPng = (screenshotsDir / L"settings_scrolled.png").wstring();
+    const std::wstring scrolledPng = (screenshotsDir / ScreenshotName(L"settings_scrolled", language)).wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, scrolledPng));
     ASSERT_TRUE(std::filesystem::exists(scrolledPng));
 
@@ -3788,6 +3807,111 @@ void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
+// Width of `text` in pixels for a UI font of `dipSize`, drawn the way the windows draw it (single
+// line, no wrapping, no trimming).
+float MeasureTextPx(HDC dc, const wchar_t* text, float scale, int dipSize, int weight) {
+    pellic::UniqueHFont font = pellic::theme::CreateUiFont(scale, dipSize, weight);
+    Gdiplus::Graphics g(dc);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    Gdiplus::Font gdiFont(dc, font.get());
+    Gdiplus::StringFormat format;
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap |
+                          Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    Gdiplus::RectF bounds;
+    g.MeasureString(text, -1, &gdiFont, Gdiplus::PointF(0.0f, 0.0f), &format, &bounds);
+    return bounds.Width;
+}
+
+// English is wider than Japanese, and the settings rows, the segmented control, the status pill, the
+// hotkey rows and the editor/gallery buttons all keep fixed DIP widths, so a label that overflows
+// would be clipped or ellipsised. The widths below mirror what those windows compute from
+// settings_layout.h and the editor/gallery toolbar constants; each label is measured with the real UI
+// font at 100 %, 150 % and 200 % scale (font and rects scale together, so this catches a label that
+// is too wide, not just a rounding difference).
+void TestUiTextFitsItsControls(HINSTANCE hInst) {
+    std::printf("Running TestUiTextFitsItsControls...\n");
+    (void)hInst;
+
+    struct FitCheck {
+        pellic::UiTextId id;
+        float availableDip;
+        int fontDip;
+        int weight;
+    };
+
+    // Settings card: 500 DIP client, 16 DIP outer pad, 16 DIP card pad, 44 DIP toggle and 52 DIP pill
+    // on the right; 4x42 DIP segmented track for the auto-hide row; 150 DIP hotkey field plus a 24 DIP
+    // reset button for the hotkey rows; seven 22 DIP swatches for the guide colour row.
+    const FitCheck checks[] = {
+        {pellic::UiTextId::SettingsGalleryAutoShow, 382.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsGalleryAutoHide, 228.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsLaunchAtStartup, 382.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsLosslessPng, 382.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsSnapping, 382.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsSnapRegions, 364.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsSnapSmallElements, 346.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsGuideColor, 212.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsAutoHide5s, 36.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsAutoHide7s, 36.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsAutoHide10s, 36.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsAutoHideOff, 36.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyPressKey, 140.0f, 11, FW_SEMIBOLD},
+        {pellic::UiTextId::SettingsHotkeyDuplicate, 140.0f, 11, FW_SEMIBOLD},
+        {pellic::UiTextId::SettingsHotkeyUnavailable, 140.0f, 11, FW_SEMIBOLD},
+        {pellic::UiTextId::SettingsHotkeyCaptureRegion, 234.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyCaptureActiveDisplay, 234.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyCaptureAllDisplays, 234.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyRecordRegion, 234.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyRecordActiveDisplay, 234.0f, 12, FW_MEDIUM},
+        {pellic::UiTextId::SettingsHotkeyRecordAllDisplays, 234.0f, 12, FW_MEDIUM},
+        // Editor: 74 DIP save buttons (11.5 DIP text, measured at 12), 68 DIP Apply / 86 DIP Cancel.
+        {pellic::UiTextId::EditorSaveOverwrite, 66.0f, 12, FW_NORMAL},
+        {pellic::UiTextId::EditorSaveCopy, 66.0f, 12, FW_BOLD},
+        {pellic::UiTextId::EditorCropApply, 60.0f, 12, FW_BOLD},
+        {pellic::UiTextId::EditorCropCancel, 78.0f, 12, FW_NORMAL},
+        // Gallery: 132 DIP empty-state capture button (12 DIP semibold).
+        {pellic::UiTextId::GalleryNewCapture, 116.0f, 12, FW_SEMIBOLD},
+    };
+
+    pellic::GdiplusScope gdip;
+    ASSERT_TRUE(gdip.IsActive());
+    pellic::UniqueHDC dc(::CreateCompatibleDC(nullptr));
+    ASSERT_TRUE(dc.get() != nullptr);
+
+    for (const pellic::UiLanguage language :
+         {pellic::UiLanguage::Japanese, pellic::UiLanguage::English}) {
+        pellic::SetUiLanguageOverrideForTest(language);
+
+        // Row 0 shares its row with the elevation pill, which the window widens to the widest status
+        // label (52 DIP in Japanese, wider for "Standard"), so the label loses exactly that much.
+        const std::wstring standard = pellic::UiText(pellic::UiTextId::SettingsStatusStandard);
+        const float pillDip = (std::max)(
+            52.0f, MeasureTextPx(dc.get(), standard.c_str(), 1.0f, 11, FW_SEMIBOLD) + 16.0f);
+        ASSERT_TRUE(pillDip <= 96.0f);
+        const std::wstring elevatedLabel = pellic::UiText(pellic::UiTextId::SettingsCaptureElevated);
+        for (const float scale : {1.0f, 1.5f, 2.0f}) {
+            const float measured =
+                MeasureTextPx(dc.get(), elevatedLabel.c_str(), scale, 13, FW_MEDIUM);
+            ASSERT_TRUE(measured <= (320.0f - (pillDip - 52.0f)) * scale);
+        }
+
+        for (const FitCheck& check : checks) {
+            const std::wstring text = pellic::UiText(check.id);
+            for (const float scale : {1.0f, 1.5f, 2.0f}) {
+                const float measured = MeasureTextPx(
+                    dc.get(), text.c_str(), scale, check.fontDip, check.weight);
+                const float available = check.availableDip * scale;
+                if (measured > available) {
+                    std::printf("  overflow: id=%d scale=%.2f measured=%.1f available=%.1f\n",
+                                static_cast<int>(check.id), scale, measured, available);
+                }
+                ASSERT_TRUE(measured <= available);
+            }
+        }
+    }
+    pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::Japanese);
+}
+
 }  // namespace
 
 int main() {
@@ -3806,8 +3930,6 @@ int main() {
     // Element snapping starts `Pellic.exe --element-probe`; never let it start this test binary.
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 
-    const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
-
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestOverlayActivationGrace(hInst);
     TestHoverStaysOnContentArea(hInst);
@@ -3815,13 +3937,22 @@ int main() {
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
     TestElementPrefetchE2E(hInst);
-    TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir);
-    TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
-    TestSettingsWindowLiveE2E(hInst, screenshotsDir);
+    // Both interface languages are rendered, so the screenshots and the checks never depend on
+    // the display language of the machine running the tests. The images are seeded per pass
+    // because the editor pass overwrites the first one.
+    for (const pellic::UiLanguage language :
+         {pellic::UiLanguage::Japanese, pellic::UiLanguage::English}) {
+        const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
+        TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir, language);
+        TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir, language);
+        TestSettingsWindowLiveE2E(hInst, screenshotsDir, language);
+    }
+    TestUiTextFitsItsControls(hInst);
     TestGalleryThumbnailLoadTiming(hInst, tmpDir);
     TestGalleryHideWithPosterInFlight(hInst, tmpDir);
     TestCoordinatorCaptureFlowE2E(tmpDir);
 
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
     pellic::SetStorageDirOverrideForTest(L"");
     if (oleHr == S_OK || oleHr == S_FALSE) {
         ::OleUninitialize();

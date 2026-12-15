@@ -34,6 +34,7 @@
 #include "core/startup_task.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
+#include "core/ui_text.h"
 #include "core/window_snap.h"
 #include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
@@ -3915,6 +3916,71 @@ void TestLogging() {
     pellic::SetLogDirOverrideForTest(L"");
 }
 
+void TestUiText() {
+    // The first preferred UI language decides: only a Japanese tag selects Japanese, and an empty
+    // list falls back to the Windows default UI language.
+    const LANGID japaneseId = MAKELANGID(LANG_JAPANESE, SUBLANG_DEFAULT);
+    const LANGID englishId = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"ja-JP"}, englishId) == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"ja"}, englishId) == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"JA-jp"}, englishId) == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"ja-JP", L"en-US"}, englishId) == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"en-US"}, japaneseId) == pellic::UiLanguage::English);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"en-US", L"ja-JP"}, japaneseId) == pellic::UiLanguage::English);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L"fr-FR"}, japaneseId) == pellic::UiLanguage::English);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({}, japaneseId) == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({}, englishId) == pellic::UiLanguage::English);
+    ASSERT_TRUE(pellic::ChooseUiLanguage({L""}, japaneseId) == pellic::UiLanguage::Japanese);
+
+    // Every id has both languages filled in, the English column carries no Japanese characters, and
+    // no entry falls back to the same text in both languages (which would mean an untranslated row).
+    const auto containsJapanese = [](const std::wstring& text) {
+        for (const wchar_t c : text) {
+            const bool japanese = (c >= 0x3040 && c <= 0x30FF) ||   // hiragana / katakana
+                                  (c >= 0x3400 && c <= 0x4DBF) ||   // CJK extension A
+                                  (c >= 0x4E00 && c <= 0x9FFF) ||   // CJK unified ideographs
+                                  (c >= 0xFF01 && c <= 0xFF60) ||   // full-width forms
+                                  (c >= 0xFFE0 && c <= 0xFFE6);     // full-width signs
+            if (japanese) {
+                return true;
+            }
+        }
+        return false;
+    };
+    int checkedIds = 0;
+    for (int i = 0; i < static_cast<int>(pellic::UiTextId::Count); ++i) {
+        const auto id = static_cast<pellic::UiTextId>(i);
+        pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::Japanese);
+        const std::wstring japanese = pellic::UiText(id);
+        pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::English);
+        const std::wstring english = pellic::UiText(id);
+        ASSERT_TRUE(!japanese.empty());
+        ASSERT_TRUE(!english.empty());
+        ASSERT_TRUE(english != japanese);
+        ASSERT_TRUE(!containsJapanese(english));
+        ++checkedIds;
+    }
+    ASSERT_EQ(checkedIds, static_cast<int>(pellic::UiTextId::Count));
+
+    // The Japanese column is the 1.0.0 wording verbatim; the English column follows Windows
+    // conventions. Both come from the same table, so a lookup cannot drift between languages.
+    pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"\u7d42\u4e86");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TraySettings)) == L"\u8a2d\u5b9a...");
+    pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::English);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"Exit");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TraySettings)) == L"Settings...");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::SettingsCaptureElevated)) ==
+                L"Capture over elevated apps");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::EditorSaveCopy)) == L"Save copy");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::EditorSaveOverwrite)) == L"Overwrite");
+
+    // Without an override the language is the one resolved from this machine's display language.
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+    const pellic::UiLanguage detected = pellic::CurrentUiLanguage();
+    ASSERT_TRUE(detected == pellic::UiLanguage::Japanese || detected == pellic::UiLanguage::English);
+}
+
 int main() {
     TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
@@ -3944,6 +4010,7 @@ int main() {
     TestCaptureEscapeKeyDecision();
     TestElementSnapLogic();
     TestLosslessPngSaving();
+    TestUiText();
     TestLogging();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);

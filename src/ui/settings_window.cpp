@@ -37,6 +37,7 @@ constexpr int kToggleHeightDip = 24;
 constexpr int kToggleKnobInsetDip = 3;
 
 constexpr int kPillWidthDip = 52;
+constexpr int kPillTextPadDip = 16;
 constexpr int kPillHeightDip = 22;
 constexpr int kPillGapDip = 10;
 
@@ -252,6 +253,8 @@ struct SettingsWindow::Impl {
     UniqueHFont fontLabel;
     UniqueHFont fontPill;
     UniqueHFont fontSegment;
+    // Width of the elevation status pill: the fixed DIP width unless the language needs more.
+    int pillWidthPx = 0;
 
     HitControl hoveredControl = HitControl::None;
     HitControl pressedControl = HitControl::None;
@@ -329,6 +332,30 @@ struct SettingsWindow::Impl {
         fontLabel = theme::CreateUiFont(dpiScale, 13, FW_MEDIUM);
         fontPill = theme::CreateUiFont(dpiScale, 11, FW_SEMIBOLD);
         fontSegment = theme::CreateUiFont(dpiScale, 12, FW_MEDIUM);
+        pillWidthPx = MeasurePillWidth();
+    }
+
+    // The status pill keeps its fixed width in Japanese and grows just enough for the English
+    // "Standard"/"Admin" labels, so neither language is clipped at any DPI scale.
+    int MeasurePillWidth() const noexcept {
+        if (!fontPill) {
+            return Scale(kPillWidthDip);
+        }
+        UniqueHDC dc(::CreateCompatibleDC(nullptr));
+        if (!dc) {
+            return Scale(kPillWidthDip);
+        }
+        HGDIOBJ previous = ::SelectObject(dc.get(), fontPill.get());
+        int widest = 0;
+        for (const UiTextId id : {UiTextId::SettingsStatusElevated, UiTextId::SettingsStatusStandard}) {
+            const wchar_t* text = UiText(id);
+            SIZE size{};
+            if (::GetTextExtentPoint32W(dc.get(), text, static_cast<int>(::wcslen(text)), &size)) {
+                widest = (std::max)(widest, static_cast<int>(size.cx));
+            }
+        }
+        ::SelectObject(dc.get(), previous);
+        return (std::max)(Scale(kPillWidthDip), widest + Scale(kPillTextPadDip));
     }
 
     void Invalidate() noexcept {
@@ -457,7 +484,7 @@ struct SettingsWindow::Impl {
     RECT GetStatusPillRect() const noexcept {
         const RECT card = GetRowRect(0);
         const RECT toggle = GetToggleRectForRow(0);
-        const int pillW = Scale(kPillWidthDip);
+        const int pillW = pillWidthPx > 0 ? pillWidthPx : Scale(kPillWidthDip);
         const int pillH = Scale(kPillHeightDip);
         const int right = toggle.left - Scale(kPillGapDip);
         const int left = right - pillW;
