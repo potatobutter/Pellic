@@ -1095,6 +1095,15 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_MOUSEWHEEL:
             // Wheel up = the parent element (ends at the whole display), wheel down = back inward.
             if (active_ && !finishing_ && !mouseDown_ && revealed_ && snapEnabled_ && !highlightHold_ && chain_.size() > 1) {
+                // Stale-chain guard: the chain in hand must describe the point
+                // under the cursor. If its innermost level does not contain the
+                // cursor (the move to this point has not landed its answer or
+                // snapshot yet), re-resolve locally; without a local hit, ignore
+                // the step instead of stepping the previous point's chain.
+                if (::PtInRect(&chain_.back().rect, cursorScreenPt_) == FALSE &&
+                    !TryApplySnapshot(cursorScreenPt_)) {
+                    return 0;
+                }
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (delta != 0) {
                     const RECT prevHover = hoverRect_;

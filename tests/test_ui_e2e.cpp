@@ -797,10 +797,17 @@ void TestElementSnapE2E(HINSTANCE hInst) {
                         e.rect.right, e.rect.bottom, static_cast<int>(e.kind), e.parent);
         }
     }
-    // The snapshot now arrives as its own frame after the answer: let it land
-    // and re-move so the pane chain is the one in hand before wheeling.
-    PumpMessages(400);
-    moveTo(onPane);
+    // The snapshot now arrives as its own frame after the answer: wait until
+    // the pane chain is the one in hand (answer landed or snapshot resolved
+    // locally on re-move), then wheel.
+    for (int i = 0; i < 120; ++i) {
+        PumpMessages(50);
+        moveTo(onPane);
+        const auto chainNow = overlay.ChainForTest();
+        if (chainNow.size() >= 3 && ::EqualRect(&chainNow[2].rect, &paneRect) != FALSE) {
+            break;
+        }
+    }
     {
         const auto chainBefore = overlay.ChainForTest();
         std::printf("  sticky-wheel pre-wheel chain=%d probeRequests=%d local=%d\n",

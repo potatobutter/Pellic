@@ -2656,8 +2656,16 @@ public:
                 buffer_.insert(buffer_.end(), tmp, tmp + got);
                 appended = true;
             } else {
+                // Slice expired: cancel, then harvest the read if it completed
+                // concurrently. Discarding a completed read's bytes would
+                // desynchronize the frame stream (the next header would be
+                // misaligned and rejected as malformed, losing the frame).
                 ::CancelIoEx(handle_, &ov);
-                ::WaitForSingleObject(ev, 100);
+                if (::WaitForSingleObject(ev, 100) == WAIT_OBJECT_0 &&
+                    ::GetOverlappedResult(handle_, &ov, &got, FALSE) && got > 0) {
+                    buffer_.insert(buffer_.end(), tmp, tmp + got);
+                    appended = true;
+                }
             }
         }
         ::CloseHandle(ev);
@@ -2677,6 +2685,8 @@ public:
         if (header.reserved == kWireReplyProgress) {
             // Header only: chainCount is the stage id, snapshotCount the elapsed ms.
             if (header.chainCount > kStageMax) {
+                LogWarning(L"probe", L"malformed helper progress frame: stage=" +
+                                         std::to_wstring(header.chainCount));
                 malformed = true;
                 return std::nullopt;
             }
@@ -2695,6 +2705,10 @@ public:
             header.chainCount > kMaxWireRects ||
             header.snapshotCount > snapCap ||
             (header.reserved == kWireReplyPrefetchEnd && (header.chainCount > 0 || header.snapshotCount > 0))) {
+            LogWarning(L"probe", L"malformed helper frame: tag=" + std::to_wstring(header.reserved) +
+                                     L" chain=" + std::to_wstring(header.chainCount) +
+                                     L" snap=" + std::to_wstring(header.snapshotCount) +
+                                     L" anchor=" + std::to_wstring(header.anchorIndex));
             malformed = true;
             return std::nullopt;
         }
