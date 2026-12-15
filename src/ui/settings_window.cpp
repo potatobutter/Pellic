@@ -1490,7 +1490,7 @@ struct SettingsWindow::Impl {
                 DrawRowLabel(
                     g,
                     memDC.get(),
-                    8,
+                    9,
                     UiText(UiTextId::SettingsGuideColor),
                     static_cast<float>(GetGuideSwatchRect(0).left));
 
