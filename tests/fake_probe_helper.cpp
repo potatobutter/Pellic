@@ -16,6 +16,11 @@
 //                   always cut short after 80 ms (simulating a window that is
 //                   preempted on every attempt): it is dropped without a frame
 //                   after the attempt cap, the rest of the batch still arrives
+//   late-reply    first real request sleeps 600 ms, then answers with the
+//                   target window inset by 40 px (kind Pane); later requests
+//                   answer at once the same way
+//   slow-reply    like late-reply but the first request sleeps 1200 ms (past
+//                   the tray's 400 ms interim fallback, inside its deadline)
 //   prefetch-hang  single-threaded legacy behaviour: the first window sleeps
 //                   30 s (a hung app): the tray's no-progress watchdog abandons
 //                   the batch wait, and a real request issued meanwhile hits the
@@ -395,6 +400,10 @@ int ThreadedPrefetchMain(HANDLE in, HANDLE out, bool selfCutFirst) {
 }  // namespace
 
 int wmain() {
+    // Per-monitor aware so GetWindowRect returns the same physical coordinates
+    // the tray (and the test driver) use; without it the inset/prefetch rects
+    // below would be DPI-virtualized on scaled displays.
+    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
     HANDLE out = ::GetStdHandle(STD_OUTPUT_HANDLE);
     if (!in || in == INVALID_HANDLE_VALUE || !out || out == INVALID_HANDLE_VALUE) {
@@ -411,6 +420,8 @@ int wmain() {
     }
     const bool sleepFirst = modeStr == L"sleep";
     const bool prefetchHang = modeStr == L"prefetch-hang";
+    const DWORD firstDelayMs = modeStr == L"late-reply" ? 600 : (modeStr == L"slow-reply" ? 1200 : 0);
+    const bool insetReply = firstDelayMs > 0;
     bool slept = false;
     for (;;) {
         WireRequest req;
@@ -446,8 +457,22 @@ int wmain() {
             // can release the worker; the tray then terminates this process.
             ::Sleep(30000);
         }
+        if (firstDelayMs > 0 && !slept) {
+            slept = true;
+            ::Sleep(firstDelayMs);
+        }
         WireElement el;
-        el.rc = RECT{req.x - 5, req.y - 5, req.x + 5, req.y + 5};
+        if (insetReply) {
+            RECT wrc{};
+            if (::GetWindowRect(reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)), &wrc) &&
+                wrc.right - wrc.left > 200 && wrc.bottom - wrc.top > 200) {
+                el.rc = RECT{wrc.left + 40, wrc.top + 40, wrc.right - 40, wrc.bottom - 40};
+            } else {
+                el.rc = RECT{req.x - 5, req.y - 5, req.x + 5, req.y + 5};
+            }
+        } else {
+            el.rc = RECT{req.x - 5, req.y - 5, req.x + 5, req.y + 5};
+        }
         el.kind = 2;  // ElementKind::Pane
         if (!WriteFrame(out, kWireReplyReal, req.hwnd, &el, 1, nullptr, 0)) {
             break;

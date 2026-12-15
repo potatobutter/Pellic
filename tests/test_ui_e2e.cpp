@@ -1019,10 +1019,11 @@ void TestElementSnapE2E(HINSTANCE hInst) {
 
     // Deferred reveal: with the real cursor still on the large pane as the first probe
     // point and no mouse movement at all after Start, the overlay window must stay
-    // hidden until the first probe answer is applied, and the first visible frame must
-    // already show the probe-resolved pane -- never the whole window flashing first
-    // while the cold helper spawns. Observed through WM_PRINTCLIENT frames: the accent
-    // border at the pane's top edge vs the window's top edge.
+    // hidden until the first applied answer or the 150 ms reveal cap. An answer
+    // inside the cap reveals directly with the pane; on a cold helper the cap
+    // reveals the window level first (never immediately at Start) and the pane
+    // refines in when the answer lands. Observed through WM_PRINTCLIENT frames:
+    // the accent border at the pane's top edge vs the window's top edge.
     {
         HWND coverFirst = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
                                             WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
@@ -1128,10 +1129,12 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ::SelectObject(printDc.get(), oldPrintBmp);
         ASSERT_TRUE(firstVisibleMs >= 0);
         ASSERT_TRUE(firstPaneMs >= 0);
-        // The first visible frame already carries the pane accent, and no window-level
-        // accent ever precedes it (the window-level flash the deferred reveal removes).
-        ASSERT_TRUE(firstPaneMs >= firstVisibleMs && firstPaneMs - firstVisibleMs < 250);
-        ASSERT_TRUE(firstWinMs < 0 || firstWinMs > firstPaneMs);
+        // No immediate window-level flash at Start: a window accent that
+        // precedes the pane accent is only the 150 ms cap reveal, and the
+        // pane accent follows once the answer (or the interim) lands. An
+        // answer inside the cap reveals the pane directly as the first frame.
+        ASSERT_TRUE(firstWinMs < 0 || firstWinMs > firstPaneMs || firstVisibleMs >= 100);
+        ASSERT_TRUE(firstPaneMs >= firstVisibleMs);
         ASSERT_TRUE(NearRect(overlayFirst.HoverRect(), paneRect));
         ::DestroyWindow(coverFirst);
         overlayFirst.Cancel();
@@ -1225,7 +1228,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
 
     // Cancel and cap while hidden, against the fake helper in sleep mode (never
     // replies): Esc while hidden cancels cleanly (no stuck hidden window, probe
-    // stopped), and without Esc the 3 s reveal cap shows the overlay at the logical
+    // stopped), and without Esc the 150 ms reveal cap shows the overlay at the logical
     // window level instead of waiting for the helper's reply deadline.
     {
         const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
@@ -1277,13 +1280,115 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             const ULONGLONG capElapsed = ::GetTickCount64() - capT0;
             std::printf("  hidden cap reveal: elapsedMs=%llu\n", static_cast<unsigned long long>(capElapsed));
             ASSERT_TRUE(revealedCap);
-            ASSERT_TRUE(capElapsed >= 2000 && capElapsed < 7000);
+            ASSERT_TRUE(capElapsed >= 80 && capElapsed < 2000);
             ASSERT_TRUE(NearRect(overlayCap.HoverRect(), winRect));
             overlayCap.Cancel();
             PumpMessages(30);
             ASSERT_TRUE(finishedCap && !resultCap.accepted);
             ASSERT_TRUE(!overlayCap.IsActive());
         }
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+
+    // Late answer after the reveal cap: the fake helper answers its first
+    // request after 600 ms with the window inset by 40 px. The overlay must
+    // reveal at the cap with the window level, then refine to the inset when
+    // the answer lands; the answer still starts the prefetch and its round
+    // trip sample is the real ~600 ms, not the interim's.
+    {
+        const RECT insetRect{winRect.left + 40, winRect.top + 40, winRect.right - 40, winRect.bottom - 40};
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"late-reply");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::CaptureOverlay overlayLate;
+        overlayLate.SetInitialCursorPointForTest(onPane);
+        bool finishedLate = false;
+        pellic::CaptureResult resultLate{};
+        ASSERT_TRUE(overlayLate.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedLate = true;
+            resultLate = r;
+        }));
+        HWND ovLate = overlayLate.Handle();
+        ASSERT_TRUE(ovLate != nullptr);
+        bool sawWindowAtCap = false;
+        bool sawInset = false;
+        const ULONGLONG lateEnd = ::GetTickCount64() + 8000;
+        while (::GetTickCount64() < lateEnd && !sawInset) {
+            PumpMessages(15);
+            if (!sawWindowAtCap && ::IsWindowVisible(ovLate) && NearRect(overlayLate.HoverRect(), winRect)) {
+                sawWindowAtCap = true;
+            }
+            if (NearRect(overlayLate.HoverRect(), insetRect)) {
+                sawInset = true;
+            }
+        }
+        {
+            const RECT hov = overlayLate.HoverRect();
+            std::printf("  late answer: sawWindowAtCap=%d sawInset=%d finalHover=%ld,%ld %ldx%ld wantInset=%ld,%ld %ldx%ld\n",
+                        sawWindowAtCap ? 1 : 0, sawInset ? 1 : 0,
+                        static_cast<long>(hov.left), static_cast<long>(hov.top),
+                        static_cast<long>(hov.right - hov.left), static_cast<long>(hov.bottom - hov.top),
+                        static_cast<long>(insetRect.left), static_cast<long>(insetRect.top),
+                        static_cast<long>(insetRect.right - insetRect.left),
+                        static_cast<long>(insetRect.bottom - insetRect.top));
+        }
+        ASSERT_TRUE(sawWindowAtCap);
+        ASSERT_TRUE(sawInset);
+        ASSERT_TRUE(overlayLate.HoverStatsForTest().prefetchRequested > 0);
+        ASSERT_TRUE(!overlayLate.HoverStatsForTest().roundTripMs.empty());
+        ASSERT_TRUE(overlayLate.HoverStatsForTest().roundTripMs.front() >= 550);
+        overlayLate.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finishedLate && !resultLate.accepted);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+
+    // Interim fallback then real answer: the fake helper answers its first
+    // request after 1200 ms (past the tray's 400 ms interim). The overlay
+    // must show the Win32 pane from the interim first, then refine to the
+    // inset when the real answer lands (not widen-blocked against the
+    // interim chain), with the real round trip counted, not the interim's.
+    {
+        const RECT insetRect{winRect.left + 40, winRect.top + 40, winRect.right - 40, winRect.bottom - 40};
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"slow-reply");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::CaptureOverlay overlaySlow;
+        overlaySlow.SetInitialCursorPointForTest(onPane);
+        bool finishedSlow = false;
+        pellic::CaptureResult resultSlow{};
+        ASSERT_TRUE(overlaySlow.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedSlow = true;
+            resultSlow = r;
+        }));
+        HWND ovSlow = overlaySlow.Handle();
+        ASSERT_TRUE(ovSlow != nullptr);
+        long long paneAtMs = -1;
+        long long insetAtMs = -1;
+        const ULONGLONG slowT0 = ::GetTickCount64();
+        while (::GetTickCount64() - slowT0 < 9000 && insetAtMs < 0) {
+            PumpMessages(15);
+            const long long nowMs = static_cast<long long>(::GetTickCount64() - slowT0);
+            if (paneAtMs < 0 && NearRect(overlaySlow.HoverRect(), paneRect)) {
+                paneAtMs = nowMs;
+            }
+            if (NearRect(overlaySlow.HoverRect(), insetRect)) {
+                insetAtMs = nowMs;
+            }
+        }
+        std::printf("  interim then real: paneAt=%lld insetAt=%lld\n", paneAtMs, insetAtMs);
+        ASSERT_TRUE(paneAtMs >= 0);
+        ASSERT_TRUE(insetAtMs > paneAtMs);
+        ASSERT_TRUE(overlaySlow.HoverStatsForTest().prefetchRequested > 0);
+        ASSERT_TRUE(!overlaySlow.HoverStatsForTest().roundTripMs.empty());
+        ASSERT_TRUE(overlaySlow.HoverStatsForTest().roundTripMs.front() >= 1100);
+        overlaySlow.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finishedSlow && !resultSlow.accepted);
         ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
     }
@@ -1444,20 +1549,132 @@ void TestElementProbeReplyTimeout(HINSTANCE hInst) {
     auto [gotReply, elapsedReply] = runOnce(L"reply", 3000, res);
     ASSERT_TRUE(gotReply);
     ASSERT_TRUE(elapsedReply < 3000);
-    ASSERT_TRUE(res.hwnd == win && res.elements.size() == 1 &&
+    ASSERT_TRUE(res.hwnd == win && res.elements.size() == 1 && !res.isInterim &&
                 NearRect(res.elements[0].rect, RECT{pt.x - 5, pt.y - 5, pt.x + 5, pt.y + 5}, 0));
 
-    // Sleep mode: no reply arrives, so the 4 s first-reply deadline fires, the helper is
-    // closed/terminated and the posted result is the Win32 fallback chain.
-    res = pellic::ElementProbeResult{};
-    auto [gotTimeout, elapsedTimeout] = runOnce(L"sleep", 9000, res);
-    ASSERT_TRUE(gotTimeout);
-    ASSERT_TRUE(elapsedTimeout >= 3000 && elapsedTimeout < 8000);
-    ASSERT_TRUE(res.hwnd == win && res.elements.size() == win32Chain.size() &&
-                !res.elements.empty() && NearRect(res.elements.back().rect, buttonRect));
+    // Sleep mode: no reply arrives. At ~400 ms the Win32 fallback is delivered
+    // as an interim result without closing the helper; at the 4 s first-reply
+    // deadline the helper is closed/terminated and the final (non-interim)
+    // posted result is again the Win32 fallback chain.
+    {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"sleep");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        probe.Request(win, pt);
+        pellic::ElementProbeResult interimRes;
+        pellic::ElementProbeResult finalRes;
+        ULONGLONG interimElapsed = 0;
+        ULONGLONG finalElapsed = 0;
+        while (::GetTickCount64() - t0 < 9000 && finalElapsed == 0) {
+            PumpMessages(10);
+            pellic::ElementProbeResult one;
+            if (!probe.TakeResult(one)) {
+                continue;
+            }
+            if (one.isInterim && interimElapsed == 0) {
+                interimRes = std::move(one);
+                interimElapsed = ::GetTickCount64() - t0;
+            } else if (!one.isInterim) {
+                finalRes = std::move(one);
+                finalElapsed = ::GetTickCount64() - t0;
+            }
+        }
+        std::printf("  mode=sleep interimMs=%llu finalMs=%llu\n",
+                    static_cast<unsigned long long>(interimElapsed),
+                    static_cast<unsigned long long>(finalElapsed));
+        probe.Stop();
+        ASSERT_TRUE(interimElapsed >= 250 && interimElapsed < 2000);
+        ASSERT_TRUE(interimRes.hwnd == win && interimRes.elements.size() == win32Chain.size() &&
+                    !interimRes.elements.empty() && NearRect(interimRes.elements.back().rect, buttonRect));
+        ASSERT_TRUE(finalElapsed >= 3000 && finalElapsed < 8000);
+        ASSERT_TRUE(finalRes.hwnd == win && finalRes.elements.size() == win32Chain.size() &&
+                    !finalRes.elements.empty() && NearRect(finalRes.elements.back().rect, buttonRect));
+    }
 
     ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::DestroyWindow(msgWnd);
+    ::DestroyWindow(win);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+// Registration delay: with PELLIC_ELEMENT_PROBE_REG_DELAY_MS the helper's focus
+// registration blocks for 6 s (a hung provider). The first real answer for a
+// healthy window must still land well before that (the registration runs off
+// the path to the first answer), and stopping the probe must not wait for the
+// blocked registration either.
+void TestElementProbeRegistrationDelay(HINSTANCE hInst) {
+    std::printf("Running TestElementProbeRegistrationDelay...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("element probe registration delay");
+        return;
+    }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_RegDelayTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"reg delay", WS_POPUP | WS_VISIBLE, 120, 80, 900, 600,
+                                 nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr);
+    HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360,
+                                  win, reinterpret_cast<HMENU>(2), hInst, nullptr);
+    ASSERT_TRUE(pane != nullptr);
+    HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(msgWnd != nullptr);
+    PumpMessages(50);
+    RECT paneRect{};
+    ::GetWindowRect(pane, &paneRect);
+    const POINT pt{paneRect.left + 400, paneRect.top + 250};
+
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_REG_DELAY_MS", L"6000");
+    pellic::ElementProbe probe;
+    const ULONGLONG t0 = ::GetTickCount64();
+    ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+    probe.Request(win, pt);
+    // The Win32 interim fallback (after ~400 ms) is expected first; the real
+    // answer must still land well before the 6 s registration would finish.
+    pellic::ElementProbeResult res;
+    bool got = false;
+    bool gotInterim = false;
+    ULONGLONG gotAt = 0;
+    ULONGLONG interimAt = 0;
+    while (::GetTickCount64() - t0 < 4500) {
+        PumpMessages(10);
+        pellic::ElementProbeResult one;
+        if (!probe.TakeResult(one)) {
+            continue;
+        }
+        if (one.isInterim) {
+            gotInterim = true;
+            interimAt = ::GetTickCount64() - t0;
+            continue;
+        }
+        res = std::move(one);
+        got = true;
+        gotAt = ::GetTickCount64() - t0;
+        break;
+    }
+    std::printf("  reg-delay interim=%d at %llu ms, real got=%d elapsedMs=%llu elems=%d\n", gotInterim ? 1 : 0,
+                static_cast<unsigned long long>(interimAt), got ? 1 : 0,
+                static_cast<unsigned long long>(gotAt), static_cast<int>(res.elements.size()));
+    ASSERT_TRUE(gotInterim);
+    ASSERT_TRUE(got);
+    ASSERT_TRUE(gotAt < 3500);
+    ASSERT_TRUE(!res.elements.empty() && NearRect(res.elements.back().rect, paneRect));
+    const ULONGLONG stopT0 = ::GetTickCount64();
+    probe.Stop();
+    std::printf("  reg-delay stop elapsedMs=%llu\n",
+                static_cast<unsigned long long>(::GetTickCount64() - stopT0));
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_REG_DELAY_MS", nullptr);
     ::DestroyWindow(msgWnd);
     ::DestroyWindow(win);
     ::UnregisterClassW(wc.lpszClassName, hInst);
@@ -4189,6 +4406,7 @@ int main() {
     TestPrefetchPartialSnapshotFallsBack(hInst);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
+    TestElementProbeRegistrationDelay(hInst);
     TestElementPrefetchE2E(hInst);
     // Both interface languages are rendered, so the screenshots and the checks never depend on
     // the display language of the machine running the tests. The images are seeded per pass
