@@ -78,6 +78,42 @@ constexpr std::array<UiTextId, kSegmentCount> kAutoHideLabelIds = {
     UiTextId::SettingsAutoHideOff,
 };
 
+// Language row: `auto` follows the Windows display language, `ja` and `en` force one.
+constexpr std::array<UiLanguagePreference, kLanguageSegmentCount> kLanguageValues = {
+    UiLanguagePreference::Auto,
+    UiLanguagePreference::Japanese,
+    UiLanguagePreference::English,
+};
+
+// A language names itself: 「日本語」 and "English" read the same in both interface languages, so only
+// "Auto" comes from the translated table.
+const wchar_t* LanguageSegmentLabel(int index) noexcept {
+    if (index == 0) {
+        return UiText(UiTextId::SettingsLanguageAuto);
+    }
+    return index == 1 ? L"\u65e5\u672c\u8a9e" : L"English";
+}
+
+// One segmented control: the setting row it sits in, its item count and its DIP metrics.
+struct SegmentMetrics {
+    int row;
+    int count;
+    int itemWidthDip;
+    int itemHeightDip;
+    int gapDip;
+    int insetDip;
+};
+
+constexpr SegmentMetrics kAutoHideSegments{
+    2, kSegmentCount, kSegmentItemWidthDip, kSegmentHeightDip, kSegmentGapDip, kSegmentInsetDip};
+constexpr SegmentMetrics kLanguageSegments{
+    4,
+    kLanguageSegmentCount,
+    kLanguageSegmentWidthDip,
+    kLanguageSegmentHeightDip,
+    kLanguageSegmentGapDip,
+    kLanguageSegmentInsetDip};
+
 enum class HitControl {
     None = 0,
     ElevationToggle,
@@ -85,6 +121,9 @@ enum class HitControl {
     AutoHideSeg1,
     AutoHideSeg2,
     AutoHideSeg3,
+    LanguageSeg0,
+    LanguageSeg1,
+    LanguageSeg2,
     StartupToggle,
     GalleryAutoShowToggle,
     LosslessToggle,
@@ -144,6 +183,18 @@ int SegmentIndexFromControl(HitControl ctrl) noexcept {
 
 HitControl ControlFromSegmentIndex(int idx) noexcept {
     return static_cast<HitControl>(static_cast<int>(HitControl::AutoHideSeg0) + idx);
+}
+
+bool IsLanguageSegmentControl(HitControl ctrl) noexcept {
+    return ctrl >= HitControl::LanguageSeg0 && ctrl <= HitControl::LanguageSeg2;
+}
+
+int LanguageSegmentIndexFromControl(HitControl ctrl) noexcept {
+    return static_cast<int>(ctrl) - static_cast<int>(HitControl::LanguageSeg0);
+}
+
+HitControl ControlFromLanguageSegmentIndex(int idx) noexcept {
+    return static_cast<HitControl>(static_cast<int>(HitControl::LanguageSeg0) + idx);
 }
 
 static_assert(kGuideColorModeCount == 7, "one guide swatch hit control per preset");
@@ -364,6 +415,19 @@ struct SettingsWindow::Impl {
         }
     }
 
+    // The interface language changed under this window: rebuild the fonts and the measured status
+    // pill, retitle it, drop a refusal message that was worded in the old language and repaint.
+    // Nothing else here caches a string, so the rows redraw in the new language immediately.
+    void ApplyLanguage() {
+        RecreateFonts();
+        feedbackIndex = -1;
+        feedbackText = nullptr;
+        if (hwnd && ::IsWindow(hwnd)) {
+            ::SetWindowTextW(hwnd, UiText(UiTextId::SettingsTitle));
+        }
+        Invalidate();
+    }
+
     void ArmMouseLeaveTracking() noexcept {
         if (trackingMouseLeave || !hwnd) {
             return;
@@ -492,33 +556,35 @@ struct SettingsWindow::Impl {
         return RECT{left, top, right, top + pillH};
     }
 
-    RECT GetSegmentedTrackRect() const noexcept {
-        const RECT card = GetRowRect(2);
-        const int inset = Scale(kSegmentInsetDip);
-        const int segW = Scale(kSegmentItemWidthDip);
-        const int segH = Scale(kSegmentHeightDip);
-        const int segGap = Scale(kSegmentGapDip);
-        const int trackW = inset * 2 + kSegmentCount * segW + (kSegmentCount - 1) * segGap;
-        const int trackH = inset * 2 + segH;
-        const int right = card.right - Scale(kCardPadXDip);
-        const int left = right - trackW;
-        const int top = card.top + ((card.bottom - card.top) - trackH) / 2;
-        return RECT{left, top, right, top + trackH};
+    RECT GetSegmentTrackRect(const SegmentMetrics& metrics) const noexcept {
+        const RECT row = GetRowRect(metrics.row);
+        const settings_layout::SwatchRect track = settings_layout::SegmentTrackIn(
+            row.top,
+            row.bottom - row.top,
+            row.right - Scale(kCardPadXDip),
+            metrics.count,
+            Scale(metrics.itemWidthDip),
+            Scale(metrics.itemHeightDip),
+            Scale(metrics.gapDip),
+            Scale(metrics.insetDip));
+        return RECT{track.left, track.top, track.right, track.bottom};
     }
 
-    RECT GetSegmentItemRect(int index) const noexcept {
-        const RECT track = GetSegmentedTrackRect();
-        const int inset = Scale(kSegmentInsetDip);
-        const int segW = Scale(kSegmentItemWidthDip);
-        const int segH = Scale(kSegmentHeightDip);
-        const int segGap = Scale(kSegmentGapDip);
-        const int left = track.left + inset + index * (segW + segGap);
-        const int top = track.top + inset;
-        return RECT{left, top, left + segW, top + segH};
+    RECT GetSegmentItemRect(const SegmentMetrics& metrics, int index) const noexcept {
+        const RECT trackRc = GetSegmentTrackRect(metrics);
+        const settings_layout::SwatchRect item = settings_layout::SegmentItemIn(
+            settings_layout::SwatchRect{trackRc.left, trackRc.top, trackRc.right, trackRc.bottom},
+            index,
+            metrics.count,
+            Scale(metrics.itemWidthDip),
+            Scale(metrics.itemHeightDip),
+            Scale(metrics.gapDip),
+            Scale(metrics.insetDip));
+        return RECT{item.left, item.top, item.right, item.bottom};
     }
 
     RECT GetGuideSwatchRect(int index) const noexcept {
-        const RECT row = GetRowRect(8);
+        const RECT row = GetRowRect(9);
         const settings_layout::SwatchRect rc = settings_layout::SwatchRectIn(
             row.top,
             row.bottom - row.top,
@@ -591,7 +657,7 @@ struct SettingsWindow::Impl {
         // The auto-hide segments are inert (not hit-tested at all) while auto-show is off.
         if (settings.galleryAutoShow) {
             for (int i = 0; i < kSegmentCount; ++i) {
-                const RECT segRc = GetSegmentItemRect(i);
+                const RECT segRc = GetSegmentItemRect(kAutoHideSegments, i);
                 if (::PtInRect(&segRc, pt)) {
                     return ControlFromSegmentIndex(i);
                 }
@@ -603,24 +669,31 @@ struct SettingsWindow::Impl {
             return HitControl::StartupToggle;
         }
 
-        const RECT losslessToggle = GetToggleRectForRow(4);
+        for (int i = 0; i < kLanguageSegmentCount; ++i) {
+            const RECT segRc = GetSegmentItemRect(kLanguageSegments, i);
+            if (::PtInRect(&segRc, pt)) {
+                return ControlFromLanguageSegmentIndex(i);
+            }
+        }
+
+        const RECT losslessToggle = GetToggleRectForRow(5);
         if (::PtInRect(&losslessToggle, pt)) {
             return HitControl::LosslessToggle;
         }
 
-        const RECT snapToggle = GetToggleRectForRow(5);
+        const RECT snapToggle = GetToggleRectForRow(6);
         if (::PtInRect(&snapToggle, pt)) {
             return HitControl::SnapEnabledToggle;
         }
 
         // Nested snap toggles are inert (not hit-tested at all) while a parent is off.
         if (settings.snapEnabled) {
-            const RECT snapRegionsToggle = GetToggleRectForRow(6);
+            const RECT snapRegionsToggle = GetToggleRectForRow(7);
             if (::PtInRect(&snapRegionsToggle, pt)) {
                 return HitControl::SnapRegionsToggle;
             }
             if (settings.snapRegions) {
-                const RECT smallElementsToggle = GetToggleRectForRow(7);
+                const RECT smallElementsToggle = GetToggleRectForRow(8);
                 if (::PtInRect(&smallElementsToggle, pt)) {
                     return HitControl::SmallElementsToggle;
                 }
@@ -785,6 +858,24 @@ struct SettingsWindow::Impl {
             return;
         }
 
+        if (IsLanguageSegmentControl(ctrl)) {
+            const int idx = LanguageSegmentIndexFromControl(ctrl);
+            if (idx < 0 || idx >= kLanguageSegmentCount) {
+                return;
+            }
+            const UiLanguagePreference language = kLanguageValues[static_cast<size_t>(idx)];
+            if (settings.language == language) {
+                return;
+            }
+            settings.language = language;
+            // Applied before the notification, so this window redraws in the new language even when
+            // nobody listens to onSettingsChanged.
+            ApplyUiLanguagePreference(language);
+            ApplyLanguage();
+            NotifySettingsChanged();
+            return;
+        }
+
         if (ctrl == HitControl::StartupToggle) {
             settings.launchAtStartup = !settings.launchAtStartup;
             Invalidate();
@@ -929,6 +1020,74 @@ struct SettingsWindow::Impl {
         sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         g.DrawString(label, -1, &labelFont, labelRf, &sf, &labelBrush);
+    }
+
+    // A segmented control in the style of the gallery auto-hide row: `labels` and `selected` index by
+    // item, and the hit controls are contiguous from `firstControl`. A disabled track keeps the
+    // stored choice visible, dimmed.
+    void DrawSegmentedTrack(
+        Gdiplus::Graphics& g,
+        HDC memDC,
+        const SegmentMetrics& metrics,
+        const wchar_t* const* labels,
+        const bool* selected,
+        HitControl firstControl,
+        bool disabled) {
+        const RECT trackRc = GetSegmentTrackRect(metrics);
+        const Gdiplus::RectF trackRf = theme::ToGdiplusRectF(trackRc);
+        Gdiplus::GraphicsPath trackPath;
+        theme::AddRoundedRect(trackPath, trackRf, ScaleF(theme::kRadiusMedium));
+
+        Gdiplus::SolidBrush trackBg(theme::ToGdiplusColor(theme::kBgWindow));
+        g.FillPath(&trackBg, &trackPath);
+        Gdiplus::Pen trackBorder(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
+        g.DrawPath(&trackBorder, &trackPath);
+
+        Gdiplus::Font segFont(memDC, fontSegment.get());
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        for (int i = 0; i < metrics.count; ++i) {
+            const RECT segRc = GetSegmentItemRect(metrics, i);
+            const Gdiplus::RectF segRf = theme::ToGdiplusRectF(segRc);
+            const auto segCtrl = static_cast<HitControl>(static_cast<int>(firstControl) + i);
+            const bool active = selected[i];
+            const bool hovered = !disabled && (hoveredControl == segCtrl);
+            const bool pressed = !disabled && (pressedControl == segCtrl) && hovered;
+
+            if (active || hovered || pressed) {
+                Gdiplus::Color segFill;
+                if (disabled) {
+                    segFill = theme::ToGdiplusColor(theme::RgbHex(0x2A, 0x33, 0x42));
+                } else if (active) {
+                    if (pressed) {
+                        segFill = theme::ToGdiplusColor(theme::RgbHex(0x25, 0x63, 0xEB));
+                    } else if (hovered) {
+                        segFill = theme::ToGdiplusColor(theme::kAccentHover);
+                    } else {
+                        segFill = theme::ToGdiplusColor(theme::kAccent);
+                    }
+                } else if (pressed) {
+                    segFill = theme::ToGdiplusColor(theme::kBgSurfaceActive);
+                } else {
+                    segFill = theme::ToGdiplusColor(theme::kBgSurfaceHover);
+                }
+
+                Gdiplus::GraphicsPath segPath;
+                theme::AddRoundedRect(segPath, segRf, ScaleF(theme::kRadiusSmall));
+                Gdiplus::SolidBrush segBrush(segFill);
+                g.FillPath(&segBrush, &segPath);
+            }
+
+            const Gdiplus::Color textColor = disabled
+                ? theme::ToGdiplusColor(theme::kTextSecondary, active ? 150 : 90)
+                : ((active || hovered) ? theme::ToGdiplusColor(theme::kTextPrimary)
+                                       : theme::ToGdiplusColor(theme::kTextSecondary));
+            Gdiplus::SolidBrush textBrush(textColor);
+            g.DrawString(labels[i], -1, &segFont, segRf, &sf, &textBrush);
+        }
     }
 
     static void DrawResetGlyph(Gdiplus::Graphics& g, const Gdiplus::RectF& box, const Gdiplus::Color& color, float dpi) {
@@ -1098,6 +1257,9 @@ struct SettingsWindow::Impl {
             {
                 const bool hoverGeneral =
                     hoveredControl == HitControl::ElevationToggle || IsSegmentControl(hoveredControl) ||
+                    hoveredControl == HitControl::LanguageSeg0 ||
+                    hoveredControl == HitControl::LanguageSeg1 ||
+                    hoveredControl == HitControl::LanguageSeg2 ||
                     hoveredControl == HitControl::GalleryAutoShowToggle ||
                     hoveredControl == HitControl::StartupToggle;
                 const bool hoverSnap =
@@ -1113,9 +1275,10 @@ struct SettingsWindow::Impl {
                 DrawRowDivider(g, settings_layout::Card::General, 1);
                 DrawRowDivider(g, settings_layout::Card::General, 2);
                 DrawRowDivider(g, settings_layout::Card::General, 3);
-                DrawRowDivider(g, settings_layout::Card::Snap, 6);
+                DrawRowDivider(g, settings_layout::Card::General, 4);
                 DrawRowDivider(g, settings_layout::Card::Snap, 7);
                 DrawRowDivider(g, settings_layout::Card::Snap, 8);
+                DrawRowDivider(g, settings_layout::Card::Snap, 9);
             }
 
             // Row 1: Capture elevated apps
@@ -1189,74 +1352,25 @@ struct SettingsWindow::Impl {
 
             // Row 3: Gallery auto-hide segmented control (indented; disabled while row 2 is off)
             {
-                const RECT trackRc = GetSegmentedTrackRect();
                 const bool segDisabled = !settings.galleryAutoShow;
+                const wchar_t* labels[kSegmentCount]{};
+                bool selected[kSegmentCount]{};
+                for (int i = 0; i < kSegmentCount; ++i) {
+                    labels[i] = UiText(kAutoHideLabelIds[static_cast<size_t>(i)]);
+                    selected[i] = settings.galleryAutoHideMs == kAutoHideValuesMs[static_cast<size_t>(i)];
+                }
 
                 DrawRowLabel(
-                    g, memDC.get(), 2, UiText(UiTextId::SettingsGalleryAutoHide), static_cast<float>(trackRc.left), 18, segDisabled);
+                    g,
+                    memDC.get(),
+                    2,
+                    UiText(UiTextId::SettingsGalleryAutoHide),
+                    static_cast<float>(GetSegmentTrackRect(kAutoHideSegments).left),
+                    18,
+                    segDisabled);
 
-                const Gdiplus::RectF trackRf = theme::ToGdiplusRectF(trackRc);
-                Gdiplus::GraphicsPath trackPath;
-                theme::AddRoundedRect(trackPath, trackRf, ScaleF(theme::kRadiusMedium));
-
-                Gdiplus::SolidBrush trackBg(theme::ToGdiplusColor(theme::kBgWindow));
-                g.FillPath(&trackBg, &trackPath);
-                Gdiplus::Pen trackBorder(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
-                g.DrawPath(&trackBorder, &trackPath);
-
-                Gdiplus::Font segFont(memDC.get(), fontSegment.get());
-                Gdiplus::StringFormat sf;
-                sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-                for (int i = 0; i < kSegmentCount; ++i) {
-                    const RECT segRc = GetSegmentItemRect(i);
-                    const Gdiplus::RectF segRf = theme::ToGdiplusRectF(segRc);
-                    const HitControl segCtrl = ControlFromSegmentIndex(i);
-                    const bool active = (settings.galleryAutoHideMs == kAutoHideValuesMs[static_cast<size_t>(i)]);
-                    const bool hovered = !segDisabled && (hoveredControl == segCtrl);
-                    const bool pressed = !segDisabled && (pressedControl == segCtrl) && hovered;
-
-                    if (active || hovered || pressed) {
-                        Gdiplus::Color segFill;
-                        if (segDisabled) {
-                            // Stored value stays visible, dimmed, while auto-show is off.
-                            segFill = theme::ToGdiplusColor(theme::RgbHex(0x2A, 0x33, 0x42));
-                        } else if (active) {
-                            if (pressed) {
-                                segFill = theme::ToGdiplusColor(theme::RgbHex(0x25, 0x63, 0xEB));
-                            } else if (hovered) {
-                                segFill = theme::ToGdiplusColor(theme::kAccentHover);
-                            } else {
-                                segFill = theme::ToGdiplusColor(theme::kAccent);
-                            }
-                        } else if (pressed) {
-                            segFill = theme::ToGdiplusColor(theme::kBgSurfaceActive);
-                        } else {
-                            segFill = theme::ToGdiplusColor(theme::kBgSurfaceHover);
-                        }
-
-                        Gdiplus::GraphicsPath segPath;
-                        theme::AddRoundedRect(segPath, segRf, ScaleF(theme::kRadiusSmall));
-                        Gdiplus::SolidBrush segBrush(segFill);
-                        g.FillPath(&segBrush, &segPath);
-                    }
-
-                    const Gdiplus::Color textColor = segDisabled
-                        ? theme::ToGdiplusColor(theme::kTextSecondary, active ? 150 : 90)
-                        : (active || hovered)
-                            ? theme::ToGdiplusColor(theme::kTextPrimary)
-                            : theme::ToGdiplusColor(theme::kTextSecondary);
-                    Gdiplus::SolidBrush textBrush(textColor);
-                    g.DrawString(
-                        UiText(kAutoHideLabelIds[static_cast<size_t>(i)]),
-                        -1,
-                        &segFont,
-                        segRf,
-                        &sf,
-                        &textBrush);
-                }
+                DrawSegmentedTrack(
+                    g, memDC.get(), kAutoHideSegments, labels, selected, HitControl::AutoHideSeg0, segDisabled);
             }
 
             // Row 4: Launch at Windows startup
@@ -1277,13 +1391,33 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 5: Lossless (PNG) saving
+            // Row 5: Interface language (the last row of this card; applies at once, no restart)
             {
-                const RECT toggleRc = GetToggleRectForRow(4);
+                const wchar_t* labels[kLanguageSegmentCount]{};
+                bool selected[kLanguageSegmentCount]{};
+                for (int i = 0; i < kLanguageSegmentCount; ++i) {
+                    labels[i] = LanguageSegmentLabel(i);
+                    selected[i] = settings.language == kLanguageValues[static_cast<size_t>(i)];
+                }
+
+                DrawRowLabel(
+                    g,
+                    memDC.get(),
+                    4,
+                    UiText(UiTextId::SettingsLanguage),
+                    static_cast<float>(GetSegmentTrackRect(kLanguageSegments).left));
+
+                DrawSegmentedTrack(
+                    g, memDC.get(), kLanguageSegments, labels, selected, HitControl::LanguageSeg0, false);
+            }
+
+            // Row 6: Lossless (PNG) saving
+            {
+                const RECT toggleRc = GetToggleRectForRow(5);
                 const bool hoverToggle = (hoveredControl == HitControl::LosslessToggle);
                 const bool pressToggle = (pressedControl == HitControl::LosslessToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 4, UiText(UiTextId::SettingsLosslessPng), static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 5, UiText(UiTextId::SettingsLosslessPng), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1294,13 +1428,13 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 6: Snap on/off (master toggle for the two nested rows below)
+            // Row 7: Snap on/off (master toggle for the two nested rows below)
             {
-                const RECT toggleRc = GetToggleRectForRow(5);
+                const RECT toggleRc = GetToggleRectForRow(6);
                 const bool hoverToggle = (hoveredControl == HitControl::SnapEnabledToggle);
                 const bool pressToggle = (pressedControl == HitControl::SnapEnabledToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 5, UiText(UiTextId::SettingsSnapping), static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 6, UiText(UiTextId::SettingsSnapping), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1311,9 +1445,9 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 7: Snap element regions (indented; disabled while row 6 is off)
+            // Row 8: Snap element regions (indented; disabled while the master toggle is off)
             {
-                const RECT toggleRc = GetToggleRectForRow(6);
+                const RECT toggleRc = GetToggleRectForRow(7);
                 const bool disabled = !settings.snapEnabled;
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SnapRegionsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
@@ -1331,9 +1465,9 @@ struct SettingsWindow::Impl {
                     disabled);
             }
 
-            // Row 8: Snap small elements (indented further; disabled while a parent is off)
+            // Row 9: Snap small elements (indented further; disabled while a parent is off)
             {
-                const RECT toggleRc = GetToggleRectForRow(7);
+                const RECT toggleRc = GetToggleRectForRow(8);
                 const bool disabled = !settings.snapEnabled || !settings.snapRegions;
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SmallElementsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
@@ -1351,7 +1485,7 @@ struct SettingsWindow::Impl {
                     disabled);
             }
 
-            // Row 9: Guide line colour swatches (right-aligned; `system` shows the live accent)
+            // Row 10: Guide line colour swatches (right-aligned; `system` shows the live accent)
             {
                 DrawRowLabel(
                     g,

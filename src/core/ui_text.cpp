@@ -107,6 +107,8 @@ constexpr UiTextEntry kUiTextTable[] = {
     {UiTextId::SettingsSnapRegions, L"領域単位で吸着", L"Snap to regions"},
     {UiTextId::SettingsSnapSmallElements, L"部品単位で吸着", L"Snap to small elements"},
     {UiTextId::SettingsGuideColor, L"ガイド線の色", L"Guide line color"},
+    {UiTextId::SettingsLanguage, L"言語", L"Language"},
+    {UiTextId::SettingsLanguageAuto, L"自動", L"Auto"},
 
     {UiTextId::Copied, L"コピーしました", L"Copied"},
 };
@@ -142,6 +144,23 @@ bool IsJapaneseLanguageTag(const std::wstring& tag) {
            (primary[1] == L'a' || primary[1] == L'A');
 }
 
+// `text` equals `lowerCase` ignoring ASCII case.
+bool MatchesIgnoreCase(std::string_view text, std::string_view lowerCase) noexcept {
+    if (text.size() != lowerCase.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c != lowerCase[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 UiLanguage FromLanguageId(LANGID languageId) {
     return PRIMARYLANGID(languageId) == LANG_JAPANESE ? UiLanguage::Japanese : UiLanguage::English;
 }
@@ -165,6 +184,10 @@ UiLanguage DetectLanguage() {
 }
 
 std::optional<UiLanguage> g_languageOverride;
+// The language the setting asked for; empty means `auto`, i.e. follow Windows.
+std::optional<UiLanguage> g_appliedLanguage;
+// The first lookup after a change resolves `auto` once and keeps that answer.
+std::optional<UiLanguage> g_resolvedLanguage;
 
 }  // namespace
 
@@ -182,12 +205,58 @@ UiLanguage CurrentUiLanguage() {
     if (g_languageOverride.has_value()) {
         return *g_languageOverride;
     }
-    static const UiLanguage detected = DetectLanguage();
-    return detected;
+    if (!g_resolvedLanguage.has_value()) {
+        g_resolvedLanguage = g_appliedLanguage.has_value() ? *g_appliedLanguage : DetectLanguage();
+    }
+    return *g_resolvedLanguage;
+}
+
+void ApplyUiLanguagePreference(UiLanguagePreference preference) noexcept {
+    switch (preference) {
+    case UiLanguagePreference::Japanese:
+        g_appliedLanguage = UiLanguage::Japanese;
+        break;
+    case UiLanguagePreference::English:
+        g_appliedLanguage = UiLanguage::English;
+        break;
+    case UiLanguagePreference::Auto:
+        g_appliedLanguage.reset();
+        break;
+    }
+    g_resolvedLanguage.reset();
+}
+
+const char* UiLanguagePreferenceIniValue(UiLanguagePreference preference) noexcept {
+    switch (preference) {
+    case UiLanguagePreference::Japanese: return "ja";
+    case UiLanguagePreference::English: return "en";
+    case UiLanguagePreference::Auto: break;
+    }
+    return "auto";
+}
+
+bool ParseUiLanguagePreference(std::string_view text, UiLanguagePreference& out) noexcept {
+    if (MatchesIgnoreCase(text, "ja")) {
+        out = UiLanguagePreference::Japanese;
+        return true;
+    }
+    if (MatchesIgnoreCase(text, "en")) {
+        out = UiLanguagePreference::English;
+        return true;
+    }
+    if (MatchesIgnoreCase(text, "auto")) {
+        out = UiLanguagePreference::Auto;
+        return true;
+    }
+    return false;
 }
 
 void SetUiLanguageOverrideForTest(std::optional<UiLanguage> language) {
     g_languageOverride = language;
+}
+
+const wchar_t* UiLanguageCode(UiLanguage language) noexcept {
+    return language == UiLanguage::English ? L"en" : L"ja";
 }
 
 const wchar_t* UiText(UiTextId id) {

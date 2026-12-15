@@ -32,6 +32,9 @@ public:
         const std::wstring& highlightPath = L"");
 
     void Refresh(const std::wstring& highlightPath = L"");
+    // The interface language changed: re-send the tooltip texts and repaint, keeping the window,
+    // its cards and the selection as they are.
+    void RefreshLanguage() noexcept;
     void HideAndRelease();
     bool IsVisible() const noexcept;
     HWND Handle() const noexcept;

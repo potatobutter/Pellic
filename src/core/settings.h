@@ -10,6 +10,7 @@
 #include "core/hotkeys.h"
 #include "core/image_format.h"
 #include "core/record_options.h"
+#include "core/ui_text.h"
 
 namespace pellic {
 
@@ -26,6 +27,9 @@ struct AppSettings {
     StickySizeTarget stickySnapTarget{};  // last wheel-chosen snap target (size or window), kept across restarts
     HotkeySet hotkeys = HotkeySet::Defaults();  // global shortcuts (settings window)
     RecordOptions record;                       // last choices made in the recording bar
+    // Interface language; `auto` (also for a missing or unreadable value) follows the Windows
+    // display language.
+    UiLanguagePreference language = UiLanguagePreference::Auto;
 };
 
 void SetSettingsPathOverrideForTest(const std::wstring& filePath);

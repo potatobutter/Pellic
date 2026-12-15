@@ -520,6 +520,9 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.launchAtStartup = *parsed;
             }
+        } else if (key == "language") {
+            // Unknown or missing values keep following the Windows display language.
+            ParseUiLanguagePreference(val, settings.language);
         } else if (key == "image_format") {
             // Unknown or missing values keep the JPEG default.
             ParseImageFormat(val, settings.imageFormat);
@@ -618,6 +621,9 @@ bool SaveSettings(const AppSettings& settings) {
     payload += settings.galleryAutoShow ? "1\r\n" : "0\r\n";
     payload += "launch_at_startup=";
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
+    payload += "language=";
+    payload += UiLanguagePreferenceIniValue(settings.language);
+    payload += "\r\n";
     payload += "image_format=";
     payload += ImageFormatIniValue(settings.imageFormat);
     payload += "\r\nsnap_enabled=";

@@ -123,6 +123,7 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
             (IsProcessElevated() ? L", elevated" : L""));
 
     settings_ = LoadSettings();
+    ApplyUiLanguagePreference(settings_.language);
     ApplySnapSettingsToOverlay();
     ApplyHotkeySettings();
     if (options_.autoHideMs.has_value()) {
@@ -1292,6 +1293,7 @@ void PellicApp::OpenSettings() {
     }
     ::KillTimer(hwnd_, kTimerIdleTrimFollowup);
     settings_ = LoadSettings();
+    ApplyUiLanguagePreference(settings_.language);
     if (IsPackagedApp()) {
         // The StartupTask is the source of truth (the user can switch it off in Windows Settings).
         settings_.launchAtStartup = IsStartupTaskEnabled(QueryStartupTask());
@@ -1348,6 +1350,7 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
         // The recorder child saves its own bar choices; keep whatever is on disk for those.
         const AppSettings onDisk = LoadSettings();
         const bool startupChanged = updated.launchAtStartup != settings_.launchAtStartup;
+        const bool languageChanged = updated.language != settings_.language;
         const StickySizeTarget sticky = settings_.stickySnapTarget;
         settings_ = updated;
         settings_.record = onDisk.record;
@@ -1365,6 +1368,13 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
         }
         SaveSettings(settings_);
         ApplyHotkeySettings();
+        if (languageChanged) {
+            // The tray menu and every later toast read the table fresh; the windows that already
+            // cached a label, a tooltip or a measured width redraw here.
+            ApplyUiLanguagePreference(settings_.language);
+            gallery_.RefreshLanguage();
+            editor_.RefreshLanguage();
+        }
         gallery_.SetAutoHideDurationMs(updated.galleryAutoHideMs);
         if (!IsPackagedApp()) {
             SyncStartupRegistration(updated.launchAtStartup, IsProcessElevated());

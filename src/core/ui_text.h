@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pellic {
@@ -99,6 +100,8 @@ enum class UiTextId : int {
     SettingsSnapRegions,
     SettingsSnapSmallElements,
     SettingsGuideColor,
+    SettingsLanguage,
+    SettingsLanguageAuto,
 
     Copied,
 
@@ -107,6 +110,16 @@ enum class UiTextId : int {
 
 enum class UiLanguage { Japanese, English };
 
+// The user's choice in settings.ini (`language`): `auto` follows the Windows display language,
+// `ja` and `en` override it.
+enum class UiLanguagePreference { Auto, Japanese, English };
+
+// settings.ini value of `preference`: "auto", "ja" or "en".
+const char* UiLanguagePreferenceIniValue(UiLanguagePreference preference) noexcept;
+// Reads a settings.ini `language` value ("auto" / "ja" / "en", any case). An unknown or missing
+// value leaves `out` untouched, which keeps `auto` the default of a fresh or hand-edited file.
+bool ParseUiLanguagePreference(std::string_view text, UiLanguagePreference& out) noexcept;
+
 // Decides the interface language from the user's preferred UI language list: the first entry wins,
 // a Japanese primary language tag ("ja", "ja-JP") selects Japanese and everything else English. An
 // empty or unusable list falls back to the Windows default UI language id.
@@ -114,12 +127,22 @@ UiLanguage ChooseUiLanguage(
     const std::vector<std::wstring>& preferredLanguages,
     LANGID defaultUiLanguage);
 
-// The interface language of this process, resolved once from GetUserPreferredUILanguages (first
-// entry) and falling back to GetUserDefaultUILanguage. Child processes resolve it the same way.
+// The interface language of this process. The setting comes first, then the Windows display
+// language (GetUserPreferredUILanguages, falling back to GetUserDefaultUILanguage); the test
+// override sits above both. The result is cached until the next ApplyUiLanguagePreference.
 UiLanguage CurrentUiLanguage();
 
-// Test hook: forces a language instead of the detected one; std::nullopt restores the detection.
+// Applies the settings choice to this process at once: every later UiText lookup, and every window
+// that repaints afterwards, uses the new language. Called at startup before the first UI text, on
+// every change of the setting, and by child processes after they read the setting. `Auto` goes back
+// to the detected Windows display language.
+void ApplyUiLanguagePreference(UiLanguagePreference preference) noexcept;
+
+// Test hook: forces a language above the setting; std::nullopt returns to it.
 void SetUiLanguageOverrideForTest(std::optional<UiLanguage> language);
+
+// "ja" / "en": the resolved language, for diagnostics.
+const wchar_t* UiLanguageCode(UiLanguage language) noexcept;
 
 // The string `id` in the current language. Never null and never empty.
 const wchar_t* UiText(UiTextId id);

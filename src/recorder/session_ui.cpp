@@ -260,7 +260,12 @@ RECT Session::VirtualRect() const {
 }
 
 void Session::LoadOptions() {
-    options_ = LoadSettings().record;
+    const AppSettings settings = LoadSettings();
+    options_ = settings.record;
+    // The bar, its menus and the encoder names follow the same settings.ini the tray reads (portable
+    // mode and the packaged app included). Read once, so a recording that is already running keeps
+    // the language it started with.
+    ApplyUiLanguagePreference(settings.language);
 }
 
 void Session::SaveOptions() const {
@@ -277,6 +282,10 @@ int Session::Run() {
         SetSettingsPathOverrideForTest(args_.settingsPath);
     }
     LoadOptions();
+    LogInfo(
+        L"record",
+        std::wstring(L"bar start, language=") + UiLanguageCode(CurrentUiLanguage()) +
+            L", source label=" + UiText(UiTextId::RecorderSourceResolution));
 
     region_ = args_.rect;
     const RECT virt = VirtualRect();

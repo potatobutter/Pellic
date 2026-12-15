@@ -22,17 +22,25 @@ constexpr int kHotkeyCardPadDip = 6;
 // Guide colour swatches: round, right-aligned in one row of the snapping card.
 constexpr int kGuideSwatchSizeDip = 22;
 constexpr int kGuideSwatchGapDip = 10;
-constexpr int kSettingRowCount = 9;
+// Language row (the last row of the general card): a three-item segmented control in the style of
+// the gallery auto-hide row. The item is wide enough for "English" at 200 %.
+constexpr int kLanguageSegmentCount = 3;
+constexpr int kLanguageSegmentWidthDip = 58;
+constexpr int kLanguageSegmentHeightDip = 26;
+constexpr int kLanguageSegmentInsetDip = 3;
+constexpr int kLanguageSegmentGapDip = 2;
+constexpr int kSettingRowCount = 10;
 constexpr int kWheelStepDip = 60;
 constexpr int kWindowMarginDip = 12;
 
-// Cards in display order: general (rows 0-3), saving (row 4), snapping
-// (rows 5-7, nested sub-rows indented; row 8 is the guide colour), hotkeys (one row per action).
+// Cards in display order: general (rows 0-4, row 4 is the interface language), saving (row 5),
+// snapping (rows 6-8, nested sub-rows indented; row 9 is the guide colour), hotkeys (one row per
+// action).
 enum class Card { General, Saving, Snap, Hotkey };
 
 constexpr int CardRowCount(Card card) noexcept {
     switch (card) {
-        case Card::General: return 4;
+        case Card::General: return 5;
         case Card::Saving: return 1;
         case Card::Snap: return 4;
         case Card::Hotkey: return kHotkeyActionCount;
@@ -62,15 +70,15 @@ constexpr int CardTopDip(Card card) noexcept {
 }
 
 constexpr Card CardForSettingRow(int row) noexcept {
-    if (row <= 3) return Card::General;
-    if (row == 4) return Card::Saving;
+    if (row <= 4) return Card::General;
+    if (row == 5) return Card::Saving;
     return Card::Snap;
 }
 
 // Top of a setting row (0..kSettingRowCount-1) in content coordinates.
 constexpr int SettingRowTopDip(int row) noexcept {
     const Card card = CardForSettingRow(row);
-    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 4 : 5;
+    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 5 : 6;
     return CardTopDip(card) + (row - firstRow) * kRowHeightDip;
 }
 
@@ -100,6 +108,47 @@ inline SwatchRect SwatchRectIn(
     const int left = right - total + clampedIndex * (size + (std::max)(0, gap));
     const int top = rowTop + (rowHeight - size) / 2;
     return SwatchRect{left, top, left + size, top + size};
+}
+
+// Segmented control (the gallery auto-hide row and the language row): the right-aligned track
+// holding `count` items, centred in the row band [rowTop, rowTop + rowHeight). All arguments must
+// share one unit (the caller scales the DIP metrics to pixels first); the last item ends exactly at
+// `right`. The item rects come from SegmentItemIn, which clamps its index, so a stale hit index
+// cannot step outside the track.
+inline SwatchRect SegmentTrackIn(
+    int rowTop,
+    int rowHeight,
+    int right,
+    int count,
+    int itemWidth,
+    int itemHeight,
+    int gap,
+    int inset) noexcept {
+    if (count <= 0 || itemWidth <= 0 || itemHeight <= 0) {
+        return SwatchRect{right, rowTop, right, rowTop};
+    }
+    const int trackW = inset * 2 + count * itemWidth + (count - 1) * (std::max)(0, gap);
+    const int trackH = inset * 2 + itemHeight;
+    const int left = right - trackW;
+    const int top = rowTop + (rowHeight - trackH) / 2;
+    return SwatchRect{left, top, left + trackW, top + trackH};
+}
+
+inline SwatchRect SegmentItemIn(
+    const SwatchRect& track,
+    int index,
+    int count,
+    int itemWidth,
+    int itemHeight,
+    int gap,
+    int inset) noexcept {
+    if (count <= 0 || itemWidth <= 0 || itemHeight <= 0) {
+        return SwatchRect{track.left, track.top, track.left, track.top};
+    }
+    const int clampedIndex = (std::clamp)(index, 0, count - 1);
+    const int left = track.left + inset + clampedIndex * (itemWidth + (std::max)(0, gap));
+    const int top = track.top + inset;
+    return SwatchRect{left, top, left + itemWidth, top + itemHeight};
 }
 
 constexpr int HotkeyRowTopDip(int index) noexcept {

@@ -909,6 +909,24 @@ struct EditorWindow::Impl {
         Invalidate();
     }
 
+    // The interface language changed: the toolbar is re-measured (its widths come from the labels),
+    // the tooltip control's own copies of the texts are re-sent, a tip or toast still showing the old
+    // wording is dropped and the canvas repaints. Annotations, undo history and the unsaved state of
+    // an open edit are untouched.
+    void ApplyLanguage() {
+        UpdateToolbarLayout();
+        if (tooltipHwnd && ::IsWindow(tooltipHwnd)) {
+            ::SendMessageW(tooltipHwnd, TTM_POP, 0, 0);
+        }
+        if (toastVisible) {
+            toastVisible = false;
+            if (hwnd && ::IsWindow(hwnd)) {
+                ::KillTimer(hwnd, kToastTimerId);
+            }
+        }
+        Invalidate();
+    }
+
     void UpdateWindowTitle() const {
         if (!hwnd) {
             return;
@@ -3570,6 +3588,13 @@ void EditorWindow::CloseAndRelease() {
     if (onClosed) {
         onClosed();
     }
+}
+
+void EditorWindow::RefreshLanguage() {
+    if (!impl_ || !impl_->hwnd || !::IsWindow(impl_->hwnd)) {
+        return;
+    }
+    impl_->ApplyLanguage();
 }
 
 bool EditorWindow::IsOpen() const noexcept {

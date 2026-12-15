@@ -986,6 +986,21 @@ struct GalleryWindow::Impl {
         }
     }
 
+    // The interface language changed: the tooltip control keeps its own copy of each label, so the
+    // texts are re-sent, a tip still showing the old wording is popped, the transient toast is
+    // dropped and the window repaints. Cards, thumbnails and the selection are untouched.
+    void ApplyLanguage() noexcept {
+        UpdateTooltipRectsAndText();
+        if (tooltipHwnd && ::IsWindow(tooltipHwnd)) {
+            ::SendMessageW(tooltipHwnd, TTM_POP, 0, 0);
+        }
+        if (showToast) {
+            showToast = false;
+            toastText.clear();
+        }
+        Invalidate();
+    }
+
     void HandleHeaderLButtonDown(int x, int y) noexcept {
         const int btn = HitTestHeaderButton(x, y);
         if (btn >= 0) {
@@ -2756,6 +2771,13 @@ bool GalleryWindow::IsVisible() const noexcept {
 
 HWND GalleryWindow::Handle() const noexcept {
     return impl_ ? impl_->hwnd : nullptr;
+}
+
+void GalleryWindow::RefreshLanguage() noexcept {
+    if (!impl_ || !impl_->hwnd || !::IsWindow(impl_->hwnd)) {
+        return;
+    }
+    impl_->ApplyLanguage();
 }
 
 void GalleryWindow::SetAutoHideDurationMs(UINT ms) noexcept {

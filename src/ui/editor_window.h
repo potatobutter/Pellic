@@ -56,6 +56,9 @@ public:
         const EditorCallbacks& callbacks);
 
     void CloseAndRelease();
+    // The interface language changed: re-measure the toolbar, re-send the tooltip texts and repaint,
+    // keeping the open image and its unsaved annotations as they are.
+    void RefreshLanguage();
     bool IsOpen() const noexcept;
     HWND Handle() const noexcept;
 
