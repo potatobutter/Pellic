@@ -9,7 +9,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Single source of truth for the release version. CI appends its run number as the fourth
 # component through -DPELLIC_BUILD_NUMBER=<n> (FileVersion x.y.z.n); local builds use 0.
-project(Pellic VERSION 1.0.2 LANGUAGES CXX RC)
+project(Pellic VERSION 1.0.3 LANGUAGES CXX RC)
 
 set(PELLIC_BUILD_NUMBER "0" CACHE STRING "Fourth version component (CI run number)")
 if(NOT PELLIC_BUILD_NUMBER MATCHES "^[0-9]+$")
