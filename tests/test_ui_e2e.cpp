@@ -780,6 +780,23 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(overlay.StickySnapTarget().active);
     ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
     ASSERT_TRUE(waitHover(onPane, winRect, 6000));
+    {
+        const auto chainWait = overlay.ChainForTest();
+        const auto snapWait = overlay.SnapshotForTest();
+        std::printf("  sticky-wheel post-waitHover chain=%d snapEntries=%d anchorPath=%d\n",
+                    static_cast<int>(chainWait.size()), static_cast<int>(snapWait.entries.size()),
+                    static_cast<int>(snapWait.anchorPath.size()));
+        for (size_t i = 0; i < chainWait.size(); ++i) {
+            std::printf("    wait chain%zu [%ld,%ld,%ld,%ld] kind=%d\n", i, chainWait[i].rect.left,
+                        chainWait[i].rect.top, chainWait[i].rect.right, chainWait[i].rect.bottom,
+                        static_cast<int>(chainWait[i].kind));
+        }
+        for (size_t i = 0; i < snapWait.entries.size(); ++i) {
+            const auto& e = snapWait.entries[i];
+            std::printf("    wait snap%zu [%ld,%ld,%ld,%ld] kind=%d parent=%d\n", i, e.rect.left, e.rect.top,
+                        e.rect.right, e.rect.bottom, static_cast<int>(e.kind), e.parent);
+        }
+    }
     // The snapshot now arrives as its own frame after the answer: let it land
     // and re-move so the pane chain is the one in hand before wheeling.
     PumpMessages(400);
