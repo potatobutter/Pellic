@@ -132,7 +132,7 @@ public:
 
 private:
     // How the overlay window was first shown (logged; see RevealOverlay).
-    enum class RevealReason { Immediate, FinalTarget, ProbeAnswer, CapTimer };
+    enum class RevealReason { Immediate, FinalTarget, ProbeAnswer, CapTimer, InterimFallback };
     // WM_ACTIVATEAPP(FALSE): true when the overlay stays (hidden, or inside the grace period
     // after it was shown and re-activated); false when it must cancel. See capture_overlay.cpp.
     bool HandleAppDeactivated(LPARAM newThreadId);
@@ -286,6 +286,11 @@ private:
     bool highlightHold_ = false;
     bool holdTimerArmed_ = false;
     bool firstProbeAnswerApplied_ = false;
+    // The chain in hand came from an interim Win32 fallback (the helper's real
+    // answer is still pending): the real answer that follows must not be
+    // widen-blocked against it. Cleared when a real answer applies or the
+    // chain is reset.
+    bool chainFromInterim_ = false;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
     ElementChain chain_;

@@ -34,15 +34,17 @@ constexpr UINT_PTR kTimerHighlightHold = 2;
 constexpr UINT_PTR kTimerRevealCap = 3;
 constexpr UINT_PTR kTimerHiddenPoll = 4;
 // Bounded hidden wait for the first applied probe answer before the overlay is shown at
-// all. Measured cold first replies on this machine (fresh helper per attempt, topmost
-// cover): Explorer 382-838 ms, Edge 319-381 ms, an in-process Win32 target ~1.7 s in a
-// scratch harness and ~2.4 s in the e2e harness (provider marshaling to the measuring
-// process itself; a real dialog in its own process behaves like Explorer). 3000 ms covers
-// a cold first reply with margin and stays under the probe worker's 4 s first-reply
-// timeout path, so a hung helper reveals the window-level highlight after this cap
-// instead of hiding the overlay indefinitely. Typical reveals are answer-driven
-// (well under 1 s for real-process targets) and never reach the cap.
-constexpr UINT kRevealCapMs = 3000;
+// all. 150 ms: an answer inside the cap reveals directly with the resolved element
+// highlight; at the cap the overlay shows with the window-level highlight instead
+// (fully usable: drag, click, Esc) and refines to the element level when the answer
+// arrives. Cold first replies measured 319-838 ms on a healthy machine, and on a
+// machine whose UI Automation state stalls every helper the wait used to be the
+// full 3000 ms cap on every capture (then a 4 s helper timeout), so the cap is
+// deliberately short: a brief window-level first frame on slow cold starts is
+// better than a hidden overlay for seconds on a sick desktop. A late answer is
+// still applied after the cap (highlight hold / sticky targets included) and
+// still starts the prefetch exactly as an on-time answer does.
+constexpr UINT kRevealCapMs = 150;
 // While the overlay is hidden it receives no mouse messages, so the real cursor is
 // polled on a timer and the hover point re-resolved when the cursor physically moves.
 constexpr UINT kHiddenPollMs = 20;
@@ -779,6 +781,7 @@ bool CaptureOverlay::Start(
     highlightHold_ = false;
     holdTimerArmed_ = false;
     firstProbeAnswerApplied_ = false;
+    chainFromInterim_ = false;
     revealed_ = true;
     awaitingReveal_ = false;
     revealTimerArmed_ = false;
@@ -1825,6 +1828,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     beforeActivateHookForTest_ = nullptr;
     highlightHold_ = false;
     firstProbeAnswerApplied_ = false;
+    chainFromInterim_ = false;
     dirtyPending_ = false;
 
     if (backDc_) {
@@ -1898,6 +1902,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
         // it paints from dragRect_, never from hoverRect_.
         chainHwnd_ = nullptr;
         chain_.clear();
+        chainFromInterim_ = false;
         snapshot_ = ElementSnapshot{};
         snapshotHwnd_ = nullptr;
         chainHasDisplay_ = false;
@@ -1926,6 +1931,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                                 static_cast<int>(chain_.size()) > prevOuterLevels;
                     windowChanged = true;
                     chainHwnd_ = snap->hwnd;
+                    chainFromInterim_ = false;
                     snapshot_ = ElementSnapshot{};
                     snapshotHwnd_ = nullptr;
                     chain_ = WithDisplayLevel(
@@ -2013,6 +2019,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                                     ::EqualRect(&chain_[static_cast<size_t>(windowIdx)].rect, &clamped) != FALSE;
             if (!sameWindow) {
                 chainHwnd_ = snap->hwnd;
+                chainFromInterim_ = false;
                 snapshot_ = ElementSnapshot{};
                 snapshotHwnd_ = nullptr;
                 chain_ = WithDisplayLevel(
@@ -2051,6 +2058,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     ClearHighlightHold();
     chainHwnd_ = nullptr;
     chain_.clear();
+    chainFromInterim_ = false;
     snapshot_ = ElementSnapshot{};
     snapshotHwnd_ = nullptr;
     chainHasDisplay_ = false;
@@ -2098,8 +2106,8 @@ void CaptureOverlay::RefreshHoverFromChain() {
 // leaving the shown rectangle, entering an inner level, another window and a sticky wheel
 // target all resolve as before.
 bool CaptureOverlay::WouldWidenHighlight(const RECT& next) const noexcept {
-    if (stickyTarget_.active || highlightHold_ || awaitingReveal_ || !revealed_ || hoverHwnd_ == nullptr ||
-        hoverHwnd_ != chainHwnd_) {
+    if (chainFromInterim_ || stickyTarget_.active || highlightHold_ || awaitingReveal_ || !revealed_ ||
+        hoverHwnd_ == nullptr || hoverHwnd_ != chainHwnd_) {
         return false;
     }
     const RECT& cur = hoverRect_;
@@ -2255,8 +2263,8 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return false;
     }
-    if (lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x && res.point.y == lastRequestPt_.y &&
-        stats_.roundTripMs.size() < 4096) {
+    if (!res.isInterim && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
+        res.point.y == lastRequestPt_.y && stats_.roundTripMs.size() < 4096) {
         stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
         lastRequestAtMs_ = 0;  // one sample per request
     }
@@ -2324,12 +2332,19 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     // An applied answer reveals the highlight: for the deferred initial reveal this is
     // the first probe-resolved level the user sees (never the window level before it);
     // after a window transition it is the new window's resolved level.
-    const bool firstAnswer = !firstProbeAnswerApplied_;
-    firstProbeAnswerApplied_ = true;
+    // An interim fallback paints like an answer but is not the real first
+    // answer: it neither counts as one in the statistics nor starts the
+    // prefetch, and the real answer that follows still can (and must not be
+    // widen-blocked against the interim chain, see WouldWidenHighlight).
+    const bool firstAnswer = !firstProbeAnswerApplied_ && !res.isInterim;
+    if (!res.isInterim) {
+        firstProbeAnswerApplied_ = true;
+    }
+    chainFromInterim_ = res.isInterim;
     ClearHighlightHold();
     RefreshHoverFromChain();
     if (awaitingReveal_) {
-        RevealOverlay(RevealReason::ProbeAnswer);
+        RevealOverlay(res.isInterim ? RevealReason::InterimFallback : RevealReason::ProbeAnswer);
     }
     if (firstAnswer && !prefetchRequested_) {
         // The reveal path is unchanged (the first answer above was served first and
@@ -2394,6 +2409,7 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         case RevealReason::FinalTarget: how = L"final target without a probe answer"; break;
         case RevealReason::ProbeAnswer: how = L"probe answer"; break;
         case RevealReason::CapTimer: how = L"reveal cap timer"; break;
+        case RevealReason::InterimFallback: how = L"interim fallback"; break;
     }
     LogInfo(
         L"overlay",
