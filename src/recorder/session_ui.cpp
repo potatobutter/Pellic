@@ -24,6 +24,7 @@
 #include "core/record_options.h"
 #include "core/settings.h"
 #include "core/storage.h"
+#include "core/ui_text.h"
 #include "recorder/audio_capture.h"
 #include "recorder/encoder_enum.h"
 #include "recorder/media_probe.h"
@@ -134,7 +135,7 @@ const wchar_t* ResolutionLabel(ResolutionPreset preset) noexcept {
     case ResolutionPreset::P480: return L"480p";
     case ResolutionPreset::Source: break;
     }
-    return L"ソース";  // ソース
+    return UiText(UiTextId::RecorderSourceResolution);
 }
 
 const wchar_t* FormatLabel(RecordFormat format) noexcept {
@@ -1119,7 +1120,7 @@ void Session::ShowChoiceMenu(Hit hit) {
             microphones_ = EnumerateMicrophones();
             microphonesLoaded_ = true;
         }
-        ::AppendMenuW(menu.get(), MF_STRING | (options_.micDeviceId.empty() ? MF_CHECKED : 0u), kBase, L"既定のデバイス");  // 既定のデバイス
+        ::AppendMenuW(menu.get(), MF_STRING | (options_.micDeviceId.empty() ? MF_CHECKED : 0u), kBase, UiText(UiTextId::RecorderDefaultDevice));
         micIds.push_back(L"");
         for (const AudioDeviceInfo& d : microphones_) {
             ::AppendMenuW(menu.get(), MF_STRING | (d.id == options_.micDeviceId ? MF_CHECKED : 0u),
@@ -1351,7 +1352,7 @@ void Session::BeginRecording() {
     cfg.options.fps = NormalizeRecordFps(options_.fps);
     if (options_.format != RecordFormat::Gif) {
         if (!ResolveSelectedEncoder(cfg.encoder)) {
-            ReportError(L"エンコーダーがありません");  // エンコーダーがありません
+            ReportError(UiText(UiTextId::RecorderNoEncoder));
             if (args_.autoStart) {
                 Finish(kRecordExitFailed);
             }
@@ -1408,7 +1409,7 @@ void Session::OnStarted(bool ok) {
     phase_ = Phase::Ready;
     ::SetWindowLongPtrW(frame_, GWL_EXSTYLE, ::GetWindowLongPtrW(frame_, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
     ::InvalidateRect(frame_, nullptr, FALSE);
-    ReportError(L"録画を開始できません");  // 録画を開始できません
+    ReportError(UiText(UiTextId::RecorderCannotStart));
     if (!error.empty()) {
         ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }

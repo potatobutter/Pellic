@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "core/ui_text.h"
 #include "recorder/mf_scope.h"
 
 namespace pellic {
@@ -79,7 +80,7 @@ void CollectCodec(RecordFormat codec, std::vector<VideoEncoderInfo>& out) {
             if (count > 0) {
                 VideoEncoderInfo info;
                 info.id = kEncoderSoftware;
-                info.displayName = L"\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2";  // ソフトウェア
+                info.displayName = UiText(UiTextId::EncoderSoftware);
                 info.codec = codec;
                 info.hardware = false;
                 out.push_back(std::move(info));

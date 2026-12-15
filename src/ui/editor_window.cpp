@@ -20,6 +20,7 @@
 #include "core/gdiplus_scope.h"
 #include "core/log.h"
 #include "core/storage.h"
+#include "core/ui_text.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -53,13 +54,13 @@ constexpr std::array<COLORREF, 6> kSwatchColors = {
     theme::kSwatchBlack,
 };
 
-constexpr std::array<const wchar_t*, 6> kSwatchTooltips = {
-    L"赤",
-    L"アンバー",
-    L"緑",
-    L"青",
-    L"白",
-    L"黒",
+constexpr std::array<UiTextId, 6> kSwatchTooltipIds = {
+    UiTextId::EditorColorRed,
+    UiTextId::EditorColorAmber,
+    UiTextId::EditorColorGreen,
+    UiTextId::EditorColorBlue,
+    UiTextId::EditorColorWhite,
+    UiTextId::EditorColorBlack,
 };
 
 constexpr std::array<int, 3> kStrokeWidths = {2, 4, 8};
@@ -1171,51 +1172,51 @@ struct EditorWindow::Impl {
     const wchar_t* TooltipTextForItem(ToolbarItemId id) const noexcept {
         switch (id) {
         case ToolbarItemId::ToolView:
-            return L"プレビュー / 移動 (V)";
+            return UiText(UiTextId::EditorToolView);
         case ToolbarItemId::ToolCrop:
-            return L"トリミング (C)";
+            return UiText(UiTextId::EditorToolCrop);
         case ToolbarItemId::ToolRectangle:
-            return L"四角 (R)";
+            return UiText(UiTextId::EditorToolRectangle);
         case ToolbarItemId::ToolEllipse:
-            return L"丸 (E)";
+            return UiText(UiTextId::EditorToolEllipse);
         case ToolbarItemId::ToolText:
-            return L"テキスト (T)";
+            return UiText(UiTextId::EditorToolText);
         case ToolbarItemId::StyleFill:
-            return L"塗り";
+            return UiText(UiTextId::EditorStyleFill);
         case ToolbarItemId::StyleOutline:
-            return L"枠";
+            return UiText(UiTextId::EditorStyleOutline);
         case ToolbarItemId::StyleMosaic:
-            return L"モザイク (M)";
+            return UiText(UiTextId::EditorStyleMosaic);
         case ToolbarItemId::Swatch0:
         case ToolbarItemId::Swatch1:
         case ToolbarItemId::Swatch2:
         case ToolbarItemId::Swatch3:
         case ToolbarItemId::Swatch4:
         case ToolbarItemId::Swatch5:
-            return kSwatchTooltips[static_cast<size_t>(id) - static_cast<size_t>(ToolbarItemId::Swatch0)];
+            return UiText(kSwatchTooltipIds[static_cast<size_t>(id) - static_cast<size_t>(ToolbarItemId::Swatch0)]);
         case ToolbarItemId::SizeS:
             if (currentTool == EditorTool::Text) {
-                return L"文字サイズ: 小";
+                return UiText(UiTextId::EditorTextSizeSmall);
             }
-            return MosaicMode() ? L"モザイク粒度: 小 (8px)" : L"線の太さ: 細 (2px)";
+            return UiText(MosaicMode() ? UiTextId::EditorMosaicSmall : UiTextId::EditorStrokeThin);
         case ToolbarItemId::SizeM:
             if (currentTool == EditorTool::Text) {
-                return L"文字サイズ: 中";
+                return UiText(UiTextId::EditorTextSizeMedium);
             }
-            return MosaicMode() ? L"モザイク粒度: 中 (14px)" : L"線の太さ: 中 (4px)";
+            return UiText(MosaicMode() ? UiTextId::EditorMosaicMedium : UiTextId::EditorStrokeMedium);
         case ToolbarItemId::SizeL:
             if (currentTool == EditorTool::Text) {
-                return L"文字サイズ: 大";
+                return UiText(UiTextId::EditorTextSizeLarge);
             }
-            return MosaicMode() ? L"モザイク粒度: 大 (22px)" : L"線の太さ: 太 (8px)";
+            return UiText(MosaicMode() ? UiTextId::EditorMosaicLarge : UiTextId::EditorStrokeThick);
         case ToolbarItemId::Undo:
-            return L"元に戻す (Ctrl+Z)";
+            return UiText(UiTextId::EditorUndo);
         case ToolbarItemId::Redo:
-            return L"やり直し (Ctrl+Y)";
+            return UiText(UiTextId::EditorRedo);
         case ToolbarItemId::SaveCopy:
-            return L"コピー保存 (Ctrl+Shift+S)";
+            return UiText(UiTextId::EditorSaveCopyTip);
         case ToolbarItemId::SaveOverwrite:
-            return L"上書き保存: 元の画像には戻せません (Ctrl+S)";
+            return UiText(UiTextId::EditorSaveOverwriteTip);
         default:
             return L"";
         }
@@ -1424,7 +1425,7 @@ struct EditorWindow::Impl {
         const std::wstring target = EditedOverwritePath(currentPath);
         if (composited.Empty() || target.empty() || !composited.SaveAs(target, ImageFormatForPath(currentPath))) {
             LogError(L"editor", L"overwrite save failed: " + LogFileNameOf(target));
-            ShowToast(L"保存に失敗しました", true);
+            ShowToast(UiText(UiTextId::EditorSaveFailed), true);
             return;
         }
         if (::_wcsicmp(target.c_str(), currentPath.c_str()) != 0) {
@@ -1438,7 +1439,7 @@ struct EditorWindow::Impl {
         composited.CopyToClipboard(hwnd);
         dirty = false;
         UpdateWindowTitle();
-        ShowToast(L"上書き保存しました", false);
+        ShowToast(UiText(UiTextId::EditorSavedOverwrite), false);
         if (callbacks.onSaved) {
             callbacks.onSaved(currentPath, false);
         }
@@ -1455,11 +1456,11 @@ struct EditorWindow::Impl {
         const std::wstring newPath = GenerateNewCapturePath(L"_edit", format);
         if (composited.Empty() || newPath.empty() || !composited.SaveAs(newPath, format)) {
             LogError(L"editor", L"copy save failed: " + (newPath.empty() ? std::wstring(L"no file name") : LogFileNameOf(newPath)));
-            ShowToast(L"保存に失敗しました", true);
+            ShowToast(UiText(UiTextId::EditorSaveFailed), true);
             return;
         }
         composited.CopyToClipboard(hwnd);
-        ShowToast(L"コピーを保存しました", false);
+        ShowToast(UiText(UiTextId::EditorSavedCopy), false);
         if (callbacks.onSaved) {
             callbacks.onSaved(newPath, true);
         }
@@ -1472,7 +1473,7 @@ struct EditorWindow::Impl {
         }
         ImageBuffer composited = EditorWindow::RenderComposited(baseImage, annotations);
         if (!composited.Empty() && composited.CopyToClipboard(hwnd)) {
-            ShowToast(L"コピーしました", false);
+            ShowToast(UiText(UiTextId::Copied), false);
         }
     }
 
@@ -2319,7 +2320,7 @@ struct EditorWindow::Impl {
                 Gdiplus::Pen btnBorder(theme::ToGdiplusColor(theme::RgbHex(0x33, 0x41, 0x55)), 1.0f);
                 g.DrawPath(&btnBorder, &path);
                 Gdiplus::SolidBrush txtBrush(theme::ToGdiplusColor(theme::kTextPrimary));
-                g.DrawString(L"上書き保存", -1, &fontSmall, rf, &sfCenter, &txtBrush);
+                g.DrawString(UiText(UiTextId::EditorSaveOverwrite), -1, &fontSmall, rf, &sfCenter, &txtBrush);
             }
         }
 
@@ -2337,7 +2338,7 @@ struct EditorWindow::Impl {
                 Gdiplus::SolidBrush fill(theme::ToGdiplusColor(bgCol));
                 g.FillPath(&fill, &path);
                 Gdiplus::SolidBrush txtBrush(Gdiplus::Color(255, 255, 255, 255));
-                g.DrawString(L"コピー保存", -1, &fontBold, rf, &sfCenter, &txtBrush);
+                g.DrawString(UiText(UiTextId::EditorSaveCopy), -1, &fontBold, rf, &sfCenter, &txtBrush);
             }
         }
     }
@@ -2473,7 +2474,7 @@ struct EditorWindow::Impl {
                 Gdiplus::SolidBrush bg(theme::ToGdiplusColor(col));
                 g.FillPath(&bg, &path);
                 Gdiplus::SolidBrush fg(Gdiplus::Color(255, 255, 255, 255));
-                g.DrawString(L"適用", -1, &fontBtn, rf, &sf, &fg);
+                g.DrawString(UiText(UiTextId::EditorCropApply), -1, &fontBtn, rf, &sf, &fg);
             }
 
             // Cancel
@@ -2489,7 +2490,7 @@ struct EditorWindow::Impl {
                 Gdiplus::Pen border(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
                 g.DrawPath(&border, &path);
                 Gdiplus::SolidBrush fg(theme::ToGdiplusColor(theme::kTextPrimary));
-                g.DrawString(L"キャンセル", -1, &fontBtnReg, rf, &sf, &fg);
+                g.DrawString(UiText(UiTextId::EditorCropCancel), -1, &fontBtnReg, rf, &sf, &fg);
             }
         }
     }

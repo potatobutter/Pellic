@@ -34,6 +34,7 @@
 #include "core/record_args.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
+#include "core/ui_text.h"
 #include "ui/ole_drag_drop.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -955,15 +956,15 @@ struct GalleryWindow::Impl {
     const wchar_t* GetTooltipText(int btnIndex) const noexcept {
         switch (static_cast<HeaderButton>(btnIndex)) {
             case HeaderButton::Capture:
-                return L"新規キャプチャ";
+                return UiText(UiTextId::GalleryNewCapture);
             case HeaderButton::OpenFolder:
-                return L"フォルダを開く";
+                return UiText(UiTextId::GalleryOpenFolder);
             case HeaderButton::Settings:
-                return L"設定";
+                return UiText(UiTextId::GallerySettings);
             case HeaderButton::Pin:
-                return (owner && owner->IsPinned()) ? L"ピン留め解除" : L"ピン留め";
+                return UiText((owner && owner->IsPinned()) ? UiTextId::GalleryUnpin : UiTextId::GalleryPin);
             case HeaderButton::Close:
-                return L"閉じる";
+                return UiText(UiTextId::GalleryClose);
             default:
                 return L"";
         }
@@ -1329,7 +1330,7 @@ struct GalleryWindow::Impl {
         }
         if (IsVideoPath(primary)) {
             if (CopyFilesToClipboard(GatherSelectedPathsInOrder())) {
-                ShowToastMessage(L"コピーしました");
+                ShowToastMessage(UiText(UiTextId::Copied));
             }
             return;
         }
@@ -1340,7 +1341,7 @@ struct GalleryWindow::Impl {
         const bool ok = full.CopyToClipboard(hwnd);
         full.Reset();
         if (ok) {
-            ShowToastMessage(L"コピーしました");
+            ShowToastMessage(UiText(UiTextId::Copied));
         }
     }
 
@@ -1572,7 +1573,7 @@ struct GalleryWindow::Impl {
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        g.DrawString(L"新規キャプチャ", -1, &btnFont, theme::ToGdiplusRectF(btnRc), &sf, &textBrush);
+        g.DrawString(UiText(UiTextId::GalleryNewCapture), -1, &btnFont, theme::ToGdiplusRectF(btnRc), &sf, &textBrush);
     }
 
     void RenderToBackBuffer(HDC referenceDC) {
@@ -2405,11 +2406,11 @@ struct GalleryWindow::Impl {
                     return 0;
                 }
                 const bool primaryIsVideo = IsVideoPath(primaryPath);
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdEdit, primaryIsVideo ? L"再生" : L"編集");
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdCopyImage, primaryIsVideo ? L"ファイルをコピー" : L"画像をコピー");
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdShowInExplorer, L"エクスプローラーで表示");
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdEdit, UiText(primaryIsVideo ? UiTextId::GalleryMenuPlay : UiTextId::GalleryMenuEdit));
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdCopyImage, UiText(primaryIsVideo ? UiTextId::GalleryMenuCopyFile : UiTextId::GalleryMenuCopyImage));
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdShowInExplorer, UiText(UiTextId::GalleryMenuShowInExplorer));
                 ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdDelete, L"削除");
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdDelete, UiText(UiTextId::GalleryMenuDelete));
                 ::SetMenuDefaultItem(menu.get(), kCmdEdit, FALSE);
 
                 inContextMenu = true;

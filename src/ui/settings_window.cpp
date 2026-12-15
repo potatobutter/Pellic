@@ -17,6 +17,7 @@
 #include "core/guide_color.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
+#include "core/ui_text.h"
 #include "ui/settings_layout.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -28,7 +29,6 @@ namespace {
 using namespace settings_layout;
 
 constexpr wchar_t kSettingsWindowClass[] = L"Pellic_Settings_Wnd";
-constexpr wchar_t kSettingsWindowTitle[] = L"Pellic 設定";
 constexpr DWORD kWindowStyle =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
 
@@ -54,13 +54,13 @@ constexpr UINT_PTR kTimerCaptureTimeout = 2;
 constexpr UINT kFeedbackMs = 1800;
 constexpr UINT kCaptureTimeoutMs = 10000;
 
-constexpr std::array<const wchar_t*, kHotkeyActionCount> kHotkeyLabels = {
-    L"領域を撮影",
-    L"アクティブなディスプレイを撮影",
-    L"すべてのディスプレイを撮影",
-    L"領域を録画",
-    L"アクティブなディスプレイを録画",
-    L"すべてのディスプレイを録画",
+constexpr std::array<UiTextId, kHotkeyActionCount> kHotkeyLabelIds = {
+    UiTextId::SettingsHotkeyCaptureRegion,
+    UiTextId::SettingsHotkeyCaptureActiveDisplay,
+    UiTextId::SettingsHotkeyCaptureAllDisplays,
+    UiTextId::SettingsHotkeyRecordRegion,
+    UiTextId::SettingsHotkeyRecordActiveDisplay,
+    UiTextId::SettingsHotkeyRecordAllDisplays,
 };
 
 constexpr int kSegmentCount = 4;
@@ -70,11 +70,11 @@ constexpr int kSegmentInsetDip = 3;
 constexpr int kSegmentGapDip = 2;
 
 constexpr std::array<uint32_t, kSegmentCount> kAutoHideValuesMs = {5000u, 7000u, 10000u, 0u};
-constexpr std::array<const wchar_t*, kSegmentCount> kAutoHideLabels = {
-    L"5秒",
-    L"7秒",
-    L"10秒",
-    L"オフ",
+constexpr std::array<UiTextId, kSegmentCount> kAutoHideLabelIds = {
+    UiTextId::SettingsAutoHide5s,
+    UiTextId::SettingsAutoHide7s,
+    UiTextId::SettingsAutoHide10s,
+    UiTextId::SettingsAutoHideOff,
 };
 
 enum class HitControl {
@@ -667,10 +667,10 @@ struct SettingsWindow::Impl {
             NotifySettingsChanged();
             break;
         case HotkeyAssignResult::Duplicate:
-            ShowFeedback(index, L"重複しています");
+            ShowFeedback(index, UiText(UiTextId::SettingsHotkeyDuplicate));
             break;
         case HotkeyAssignResult::Invalid:
-            ShowFeedback(index, L"使用できません");
+            ShowFeedback(index, UiText(UiTextId::SettingsHotkeyUnavailable));
             break;
         }
     }
@@ -984,7 +984,7 @@ struct SettingsWindow::Impl {
                 static_cast<float>(fieldRc.left) - ScaleF(10) - labelLeft,
                 static_cast<float>(rowRc.bottom - rowRc.top));
             Gdiplus::SolidBrush labelBrush(theme::ToGdiplusColor(theme::kTextPrimary));
-            g.DrawString(kHotkeyLabels[static_cast<size_t>(i)], -1, &labelFont, labelRf, &labelFmt, &labelBrush);
+            g.DrawString(UiText(kHotkeyLabelIds[static_cast<size_t>(i)]), -1, &labelFont, labelRf, &labelFmt, &labelBrush);
 
             // Key field.
             const Gdiplus::RectF fieldRf = theme::ToGdiplusRectF(fieldRc);
@@ -1007,7 +1007,7 @@ struct SettingsWindow::Impl {
             std::wstring text;
             Gdiplus::Color textColor = theme::ToGdiplusColor(theme::kTextPrimary);
             if (capturing) {
-                text = L"キーを押してください";
+                text = UiText(UiTextId::SettingsHotkeyPressKey);
                 textColor = theme::ToGdiplusColor(theme::kAccentHover);
             } else if (refused) {
                 text = feedbackText;
@@ -1098,7 +1098,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::ElevationToggle);
                 const bool pressToggle = (pressedControl == HitControl::ElevationToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 0, L"管理者権限アプリ上でも撮影", static_cast<float>(pillRc.left));
+                DrawRowLabel(g, memDC.get(), 0, UiText(UiTextId::SettingsCaptureElevated), static_cast<float>(pillRc.left));
 
                 const Gdiplus::RectF pillRf = theme::ToGdiplusRectF(pillRc);
                 Gdiplus::GraphicsPath pillPath;
@@ -1126,7 +1126,7 @@ struct SettingsWindow::Impl {
                 sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                 sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
                 g.DrawString(
-                    isCurrentlyElevated ? L"管理者" : L"通常",
+                    UiText(isCurrentlyElevated ? UiTextId::SettingsStatusElevated : UiTextId::SettingsStatusStandard),
                     -1,
                     &pillFont,
                     pillRf,
@@ -1149,7 +1149,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = (pressedControl == HitControl::GalleryAutoShowToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 1, L"撮影後にギャラリーを表示", static_cast<float>(toggleRc.left));
+                    g, memDC.get(), 1, UiText(UiTextId::SettingsGalleryAutoShow), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1166,7 +1166,7 @@ struct SettingsWindow::Impl {
                 const bool segDisabled = !settings.galleryAutoShow;
 
                 DrawRowLabel(
-                    g, memDC.get(), 2, L"ギャラリー自動非表示", static_cast<float>(trackRc.left), 18, segDisabled);
+                    g, memDC.get(), 2, UiText(UiTextId::SettingsGalleryAutoHide), static_cast<float>(trackRc.left), 18, segDisabled);
 
                 const Gdiplus::RectF trackRf = theme::ToGdiplusRectF(trackRc);
                 Gdiplus::GraphicsPath trackPath;
@@ -1223,7 +1223,7 @@ struct SettingsWindow::Impl {
                             : theme::ToGdiplusColor(theme::kTextSecondary);
                     Gdiplus::SolidBrush textBrush(textColor);
                     g.DrawString(
-                        kAutoHideLabels[static_cast<size_t>(i)],
+                        UiText(kAutoHideLabelIds[static_cast<size_t>(i)]),
                         -1,
                         &segFont,
                         segRf,
@@ -1239,7 +1239,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = (pressedControl == HitControl::StartupToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 3, L"Windows 起動時に自動起動", static_cast<float>(toggleRc.left));
+                    g, memDC.get(), 3, UiText(UiTextId::SettingsLaunchAtStartup), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1256,7 +1256,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::LosslessToggle);
                 const bool pressToggle = (pressedControl == HitControl::LosslessToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 4, L"ロスレス (PNG) で保存", static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 4, UiText(UiTextId::SettingsLosslessPng), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1273,7 +1273,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::SnapEnabledToggle);
                 const bool pressToggle = (pressedControl == HitControl::SnapEnabledToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 5, L"吸着", static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 5, UiText(UiTextId::SettingsSnapping), static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1292,7 +1292,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 6, L"領域単位で吸着", static_cast<float>(toggleRc.left), 18, disabled);
+                    g, memDC.get(), 6, UiText(UiTextId::SettingsSnapRegions), static_cast<float>(toggleRc.left), 18, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1312,7 +1312,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 7, L"部品単位で吸着", static_cast<float>(toggleRc.left), 36, disabled);
+                    g, memDC.get(), 7, UiText(UiTextId::SettingsSnapSmallElements), static_cast<float>(toggleRc.left), 36, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1330,7 +1330,7 @@ struct SettingsWindow::Impl {
                     g,
                     memDC.get(),
                     8,
-                    L"ガイド線の色",
+                    UiText(UiTextId::SettingsGuideColor),
                     static_cast<float>(GetGuideSwatchRect(0).left));
 
                 for (int i = 0; i < kGuideColorModeCount; ++i) {
@@ -1772,7 +1772,7 @@ bool SettingsWindow::Open(
     HWND created = ::CreateWindowExW(
         0,
         kSettingsWindowClass,
-        kSettingsWindowTitle,
+        UiText(UiTextId::SettingsTitle),
         kWindowStyle,
         probeX,
         probeY,

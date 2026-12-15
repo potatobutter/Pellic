@@ -15,6 +15,7 @@
 #include "core/startup_task.h"
 #include "core/monitor_select.h"
 #include "core/storage.h"
+#include "core/ui_text.h"
 #include "core/window_snap.h"
 #include "resource.h"
 
@@ -673,17 +674,19 @@ void PellicApp::ShowTrayContextMenu() {
     const UINT actionFlags = MF_STRING | (busyCapturing ? MF_GRAYED : 0u);
 
     const std::wstring captureLabel =
-        L"\u753b\u9762\u3092\u30ad\u30e3\u30d7\u30c1\u30e3 (" + FormatHotkeyWide(hotkeys_[HotkeyAction::CaptureRegion]) + L")";
+        std::wstring(UiText(UiTextId::TrayCapture)) + L" (" +
+        FormatHotkeyWide(hotkeys_[HotkeyAction::CaptureRegion]) + L")";
     const std::wstring recordLabel =
-        L"\u753b\u9762\u3092\u9332\u753b (" + FormatHotkeyWide(hotkeys_[HotkeyAction::RecordRegion]) + L")";
+        std::wstring(UiText(UiTextId::TrayRecord)) + L" (" +
+        FormatHotkeyWide(hotkeys_[HotkeyAction::RecordRegion]) + L")";
     ::AppendMenuW(menu.get(), actionFlags, kCmdCapture, captureLabel.c_str());
     ::AppendMenuW(menu.get(), MF_STRING | ((busyCapturing && !HasRecordSession()) ? MF_GRAYED : 0u), kCmdRecord, recordLabel.c_str());
-    ::AppendMenuW(menu.get(), actionFlags, kCmdOpenGallery, L"\u30ae\u30e3\u30e9\u30ea\u30fc\u3092\u958b\u304f");
-    ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenFolder, L"\u4fdd\u5b58\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f");
-    ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenLogs, L"\u30ed\u30b0\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f");
-    ::AppendMenuW(menu.get(), MF_STRING, kCmdSettings, L"\u8a2d\u5b9a...");
+    ::AppendMenuW(menu.get(), actionFlags, kCmdOpenGallery, UiText(UiTextId::TrayOpenGallery));
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenFolder, UiText(UiTextId::TrayOpenCapturesFolder));
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenLogs, UiText(UiTextId::TrayOpenLogsFolder));
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdSettings, UiText(UiTextId::TraySettings));
     ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu.get(), MF_STRING, kCmdExit, L"\u7d42\u4e86");
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdExit, UiText(UiTextId::TrayExit));
 
     POINT pt{};
     ::GetCursorPos(&pt);

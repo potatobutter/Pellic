@@ -46,6 +46,7 @@ add_library(pellic_core STATIC
     src/core/startup_task.cpp
     src/core/storage.cpp
     src/core/thumbnail_cache.cpp
+    src/core/ui_text.cpp
     src/core/window_snap.cpp
     src/ui/capture_overlay.cpp
     src/ui/editor_window.cpp
