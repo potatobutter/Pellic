@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <functional>
 #include <optional>
 #include <string>
@@ -109,6 +110,17 @@ public:
     bool PillWarmedForTest() const noexcept { return !pillCache_.Empty(); }
     // True once the first visible paint completed (tests bound the reveal).
     bool FirstPaintDoneForTest() const noexcept { return firstPaintTickMs_ != 0; }
+    // Kind of answer that revealed the first frame: 0 none, 1 early,
+    // 2 partial, 3 complete, 4 interim, 5 cap/other (tests assert the
+    // preliminary kinds and that the complete answer did not move the rect).
+    int FirstFrameKindForTest() const noexcept {
+        if (::wcscmp(firstFrameKind_, L"early") == 0) return 1;
+        if (::wcscmp(firstFrameKind_, L"partial") == 0) return 2;
+        if (::wcscmp(firstFrameKind_, L"complete") == 0) return 3;
+        if (::wcscmp(firstFrameKind_, L"interim") == 0) return 4;
+        return ::wcscmp(firstFrameKind_, L"none") == 0 ? 0 : 5;
+    }
+    bool CompleteChangedHighlightForTest() const noexcept { return completeChangedKnown_ && completeChangedHighlight_; }
     // Prefetch cache state (tests prove a window change resolves instantly from a
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
@@ -165,7 +177,15 @@ public:
 
 private:
     // How the overlay window was first shown (logged; see RevealOverlay).
-    enum class RevealReason { Immediate, FinalTarget, ProbeAnswer, CapTimer, InterimFallback };
+    enum class RevealReason {
+        Immediate,
+        FinalTarget,
+        ProbeAnswer,
+        CapTimer,
+        InterimFallback,
+        EarlyAnswer,
+        PartialAnswer
+    };
     // WM_ACTIVATEAPP(FALSE): true when the overlay stays (hidden, or inside the grace period
     // after it was shown and re-activated); false when it must cancel. See capture_overlay.cpp.
     bool HandleAppDeactivated(LPARAM newThreadId);
@@ -175,7 +195,7 @@ private:
     void LogOverlayEnd(const wchar_t* why, const std::wstring& detail) const;
     // One INFO timing line per capture at the first visible paint (see
     // LogCaptureTiming in the .cpp); no-op until that paint happened.
-    void LogCaptureTiming();
+    void LogCaptureTiming(bool force = false);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -327,6 +347,22 @@ private:
     // widen-blocked against it. Cleared when a real answer applies or the
     // chain is reset.
     bool chainFromInterim_ = false;
+    // An early/partial descent prefix is the chain in hand: the Win32 interim
+    // fallback must not overwrite it with a coarser chain, and it is exempt
+    // from the widen block exactly like an interim chain. Cleared when a
+    // complete answer applies or the chain is reset.
+    bool preliminaryApplied_ = false;
+    // First-frame record for the timing log: which kind of answer revealed
+    // the overlay ("early"/"partial"/"complete"/"interim"/"cap"/...), when
+    // the helper sent it, how many raw levels it carried, and whether that
+    // first frame was below window level.
+    const wchar_t* firstFrameKind_ = L"none";
+    uint64_t firstFrameSentTickMs_ = 0;
+    uint32_t firstFramePrelimMs_ = 0;
+    uint32_t firstFrameLevels_ = 0;
+    bool firstFrameElement_ = false;
+    bool completeChangedHighlight_ = false;
+    bool completeChangedKnown_ = false;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
     ElementChain chain_;
@@ -378,6 +414,10 @@ private:
     uint32_t firstAnswerLevels_ = 0;
     uint32_t firstAnswerRectCalls_ = 0;
     uint32_t firstAnswerRectMs_ = 0;
+    uint32_t firstAnswerSlowestMs_ = 0;
+    uint32_t firstAnswerSlowestChildren_ = 0;
+    uint32_t firstAnswerSlowestDepth_ = 0;
+    uint32_t firstAnswerRejectedMs_ = 0;
 
     bool active_ = false;
     bool finishing_ = false;

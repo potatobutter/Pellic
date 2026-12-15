@@ -48,6 +48,26 @@ struct ElementProbeResult {
     // pending (the helper stays open and the real answer follows when it
     // lands). Not counted as the real first answer in the overlay statistics.
     bool isInterim = false;
+    // Early answer (isEarlyAnswer): the descent proved the default highlight
+    // fixed (DefaultFixedByPrefix) and sent its prefix before finishing; the
+    // complete answer for the same request follows as a normal result and
+    // only adds the finer wheel levels. Partial answer (isPartialAnswer):
+    // a time-based prefix sent while a descent call was still in flight.
+    // Neither counts as the real first answer (no prefetch trigger, no
+    // round-trip sample); the overlay may reveal with them but a later
+    // complete answer still refines the highlight.
+    bool isEarlyAnswer = false;
+    bool isPartialAnswer = false;
+    // Diagnostics of the descent that built this chain: the slowest single
+    // FindAllBuildCache call (ms, child count, depth), the ms spent in
+    // attempts whose chain was discarded (a shallow descent replaced after
+    // registration, a slow MSAA walk, the registration wait), and for an
+    // early/partial frame the ms from the helper's query start to that frame.
+    uint32_t slowestRectMs = 0;
+    uint32_t slowestRectChildren = 0;
+    uint32_t slowestRectDepth = 0;
+    uint32_t rejectedMs = 0;
+    uint32_t preliminaryMs = 0;
     // isPrefetch only: a cumulative partial snapshot of a window whose walk a real
     // request paused (entries not yet expanded are flagged frontier); a later partial
     // or the final snapshot of the same window replaces it.
@@ -98,7 +118,8 @@ public:
     // this window (it was dropped, or the point missed it), so the helper must collect
     // and send one even when its anchor is unchanged; without it the helper may skip
     // re-collection and send an anchor-only reply, which keeps the tray's snapshot.
-    void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false);
+    void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false,
+                 bool includeSmallElements = true);
     // Asks the helper to collect whole-window snapshots of the given windows (the caller
     // passes only at-least-partly-visible ones; ordered nearest-first from cursorPt with
     // firstHwnd, the window the cursor is on, always first; excludeHwnd skipped) in the

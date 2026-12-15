@@ -44,6 +44,11 @@ constexpr uint32_t kWireRequestWantSnapshot = 1;
 // partial frame meanwhile) and the batch resumes once real replies settle; only a
 // new batch or shutdown ends it.
 constexpr uint32_t kWireRequestPrefetchBatch = 2;
+// WireRequest.reserved flag: the tray has small elements off, so the chain
+// builder keeps large regions only. The helper needs the same mode to prove
+// the default highlight fixed (DefaultFixedByPrefix) exactly as the tray
+// will build it.
+constexpr uint32_t kWireRequestLargeOnly = 4;
 // WireReplyHeader.reserved tags which frame this is (the reply pipe is a stream of
 // tagged frames because prefetch frames can land between a real request and its
 // answer): 0 = a real query answer, 1 = one prefetched window snapshot,
@@ -69,6 +74,22 @@ constexpr uint32_t kWireReplyProgress = 4;
 // answer frame, so the answer never waits for the snapshot walk; a new real
 // request interrupts the walk between cross-process calls.
 constexpr uint32_t kWireReplySnapshot = 5;
+// Early answer (tag 6): the descent already proved the default highlight
+// fixed (DefaultFixedByPrefix on an unambiguous path) and sends its prefix
+// before the expensive deeper levels; the complete answer (tag 0) for the
+// same request follows. Partial answer (tag 7): published-prefix frame sent
+// by a watcher thread ~kPartialAnswerAfterMs after the query start while a
+// descent call is still in flight, when it already holds a large region
+// below the window. Neither replaces the complete answer.
+constexpr uint32_t kWireReplyEarly = 6;
+constexpr uint32_t kWireReplyDescentPartial = 7;
+// Time-based partial answer: 300 ms after the helper query start, so the
+// frame (plus ~80 ms of tray paint) still lands inside the overlay's 500 ms
+// reveal cap measured from capture start (the request itself is issued
+// shortly after the grab). Checked by a watcher thread reading the path the
+// descent publishes before every FindAll call, so a blocking call cannot
+// delay it.
+constexpr auto kPartialAnswerAfter = std::chrono::milliseconds(300);
 // Answer source carried on real/snapshot frames (header.source). 0 = none
 // (Win32 fallback / unknown). On a snapshot frame header.chainMs carries the
 // snapshot walk time instead of the chain build time.
@@ -241,6 +262,14 @@ struct WireReplyHeader {
     uint32_t rectMs = 0;
     uint32_t rectCalls = 0;
     uint64_t sentTickMs = 0;
+    // Descent diagnostics (real/early/partial frames): slowest single
+    // FindAllBuildCache call (ms, child count, depth), ms spent in discarded
+    // attempts, and for early/partial frames the ms from query start.
+    uint32_t slowestRectMs = 0;
+    uint32_t slowestRectChildren = 0;
+    uint32_t slowestRectDepth = 0;
+    uint32_t rejectedMs = 0;
+    uint32_t preliminaryMs = 0;
 };
 
 // One prefetch work item after a batch request header: the frozen window to collect.
@@ -311,6 +340,19 @@ std::vector<ComPtr<T>> CopyComPtrs(const std::vector<ComPtr<T>>& src) {
 
 // ---- helper process side: UI Automation ------------------------------------------------------
 
+// The path the descent has published for the partial-answer watcher: updated
+// before every FindAll call (the path at that moment, innermost pushed level
+// included), so the watcher can send a prefix frame while a call is blocked.
+struct DescentPublish {
+    std::mutex mutex;
+    std::vector<ElementRect> path;
+    RECT windowRect{};
+    RECT virtualRect{};
+    int minSizePx = kMinElementSizeDip;
+    bool includeSmallElements = true;
+    std::atomic<bool> done{false};
+};
+
 struct DescentState {
     IUIAutomationCacheRequest* cache = nullptr;
     IUIAutomationCondition* all = nullptr;
@@ -318,11 +360,70 @@ struct DescentState {
     std::chrono::steady_clock::time_point deadline;
     int calls = 0;
     long long rectMs = 0;  // cumulative FindAllBuildCache time
+    long long slowestMs = 0;
+    int slowestChildren = 0;
+    int slowestDepth = 0;
+    int ambiguousLevels = 0;  // levels on the current path with != 1 containing child
+    bool earlySent = false;
+    RECT windowRect{};
+    RECT virtualRect{};
+    int minSizePx = kMinElementSizeDip;
+    bool includeSmallElements = true;
+    std::shared_ptr<DescentPublish> publish;
+    // Fired once when the prefix first proves the default fixed; carries the
+    // prefix plus the rectangle diagnostics collected so far.
+    std::function<void(const std::vector<ElementRect>&, uint32_t rectMs, uint32_t rectCalls,
+                       uint32_t slowestMs, uint32_t slowestChildren, uint32_t slowestDepth)>
+        onEarly;
     std::vector<ElementRect> path;
     std::vector<ElementRect> best;
     std::vector<ComPtr<IUIAutomationElement>> pathElements;
     std::vector<ComPtr<IUIAutomationElement>> bestElements;
 };
+
+void PublishDescentPath(const DescentState& st) {
+    if (!st.publish) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(st.publish->mutex);
+    st.publish->path = st.path;
+}
+
+void PublishDescentContext(DescentState& st) {
+    if (!st.publish) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(st.publish->mutex);
+    st.publish->windowRect = st.windowRect;
+    st.publish->virtualRect = st.virtualRect;
+    st.publish->minSizePx = st.minSizePx;
+    st.publish->includeSmallElements = st.includeSmallElements;
+}
+
+// Test-only descent delay injection (mirrors PELLIC_ELEMENT_PROBE_ACCLOC_DELAY_MS
+// for the MSAA walk): PELLIC_ELEMENT_PROBE_DESCENT_DELAY_MS slept per
+// FindAllBuildCache call in the descent, plus
+// PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS per child of that call.
+struct DescentDelay {
+    long perCallMs = 0;
+    long perChildMs = 0;
+};
+
+DescentDelay ReadDescentDelay() {
+    DescentDelay d;
+    const auto readMs = [](const wchar_t* name, long cap) {
+        wchar_t buf[16]{};
+        const DWORD n = ::GetEnvironmentVariableW(name, buf, 16);
+        if (n == 0 || n >= 16) {
+            return 0L;
+        }
+        const long v = std::wcstol(buf, nullptr, 10);
+        return v > 0 ? (v > cap ? cap : v) : 0L;
+    };
+    d.perCallMs = readMs(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_MS", 5000);
+    d.perChildMs = readMs(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", 100);
+    return d;
+}
 
 ElementKind MapControlType(CONTROLTYPEID type) noexcept {
     switch (type) {
@@ -392,19 +493,38 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
         NoteCandidate(st);
         return;
     }
+    // Publish before the (possibly long) call below: the watcher can answer
+    // with this path while the call is still in flight. The path already
+    // includes the level whose children are being fetched.
+    PublishDescentPath(st);
     ++st.calls;
+    const DescentDelay delay = ReadDescentDelay();
     const auto rectStart = std::chrono::steady_clock::now();
+    if (delay.perCallMs > 0) {
+        ::Sleep(static_cast<DWORD>(delay.perCallMs));
+    }
     ComPtr<IUIAutomationElementArray> kids;
     const HRESULT rectHr = cur->FindAllBuildCache(TreeScope_Children, st.all, st.cache, kids.put());
-    st.rectMs += std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - rectStart)
-                     .count();
+    int count = 0;
+    if (SUCCEEDED(rectHr) && kids) {
+        kids->get_Length(&count);
+        if (delay.perChildMs > 0 && count > 0) {
+            ::Sleep(static_cast<DWORD>(delay.perChildMs * count));
+        }
+    }
+    const long long callMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - rectStart)
+                                 .count();
+    st.rectMs += callMs;
+    if (callMs > st.slowestMs) {
+        st.slowestMs = callMs;
+        st.slowestChildren = count;
+        st.slowestDepth = static_cast<int>(st.path.size());
+    }
     if (FAILED(rectHr) || !kids) {
         NoteCandidate(st);
         return;
     }
-    int count = 0;
-    kids->get_Length(&count);
     struct Hit {
         ComPtr<IUIAutomationElement> el;
         ElementRect er{};
@@ -432,13 +552,36 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
         NoteCandidate(st);
         return;
     }
-    // Front-most (later) siblings first.
+    // Front-most (later) siblings first. A level with more (or fewer) than
+    // one containing child makes the path ambiguous: another branch could
+    // still win, so no early answer may fire below it.
+    const bool levelAmbiguous = hits.size() != 1;
     int followed = 0;
     for (size_t i = hits.size(); i-- > 0 && followed < kMaxBranches;) {
         ++followed;
         st.path.push_back(hits[i].er);
         st.pathElements.push_back(std::move(hits[i].el));
+        if (levelAmbiguous) {
+            ++st.ambiguousLevels;
+        }
+        PublishDescentPath(st);
+        // Early answer: on an unambiguous path the default highlight is
+        // fixed as soon as the prefix holds three large levels (or the
+        // builder's total cap). Send the prefix now, before the next
+        // FindAll -- possibly the expensive level with hundreds of children
+        // -- so the first visible frame already carries the final default.
+        if (!st.earlySent && st.onEarly && st.ambiguousLevels == 0 &&
+            DefaultFixedByPrefix(st.windowRect, st.virtualRect, st.pt, st.path, st.minSizePx,
+                                 st.includeSmallElements, true)) {
+            st.earlySent = true;
+            st.onEarly(st.path, static_cast<uint32_t>(st.rectMs), static_cast<uint32_t>(st.calls),
+                       static_cast<uint32_t>(st.slowestMs), static_cast<uint32_t>(st.slowestChildren),
+                       static_cast<uint32_t>(st.slowestDepth));
+        }
         Descend(st.pathElements.back().p, st);
+        if (levelAmbiguous) {
+            --st.ambiguousLevels;
+        }
         st.pathElements.pop_back();
         st.path.pop_back();
     }
@@ -501,6 +644,12 @@ struct ChainCandidate {
     uint32_t rectMs = 0;
     uint32_t rectCalls = 0;
     bool slowRect = false;
+    // Descent diagnostics (see WireReplyHeader) and the ms spent in attempts
+    // discarded before this chain won.
+    uint32_t slowestRectMs = 0;
+    uint32_t slowestRectChildren = 0;
+    uint32_t slowestRectDepth = 0;
+    uint32_t rejectedMs = 0;
 };
 
 // Parent walk from an element already known to sit at the point up to the target window
@@ -652,6 +801,32 @@ HWND FindRenderWidgetHostHwnd(HWND target, POINT pt) {
     st.pt = pt;
     ::EnumChildWindows(target, RenderWidgetEnumCb, reinterpret_cast<LPARAM>(&st));
     return st.bestVisible ? st.bestVisible : st.bestAny;
+}
+
+// DPI of the monitor holding rc (96 when unknown) -- the same rule the tray
+// uses for the chain minimum size (MonitorDpiAt in capture_overlay.cpp), so
+// the helper's early-answer proof matches the tray's chain build.
+UINT MonitorDpiForRect(const RECT& rc) {
+    UINT dpi = 96;
+    const HMONITOR mon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if (HMODULE lib = ::LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        if (auto fn = reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(lib, "GetDpiForMonitor"))) {
+            UINT x = 0, y = 0;
+            if (mon && SUCCEEDED(fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &x, &y)) && x != 0) {
+                dpi = x;
+            }
+        }
+        ::FreeLibrary(lib);
+    }
+    return dpi;
+}
+
+RECT VirtualScreenRect() {
+    const int x = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int y = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+    return RECT{x, y, x + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                y + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
 }
 
 bool IsChromiumWindow(HWND target, POINT pt) {
@@ -1445,7 +1620,13 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
                                 const std::atomic<bool>* regDone = nullptr,
                                 const std::atomic<bool>* regFinished = nullptr,
                                 std::chrono::steady_clock::time_point requestStart =
-                                    std::chrono::steady_clock::time_point{}) {
+                                    std::chrono::steady_clock::time_point{},
+                                IUIAutomationCacheRequest* descentCache = nullptr,
+                                std::shared_ptr<DescentPublish> publish = nullptr,
+                                const std::function<void(const std::vector<ElementRect>&, uint32_t,
+                                                         uint32_t, uint32_t, uint32_t, uint32_t)>*
+                                    onEarly = nullptr,
+                                bool includeSmallElements = true) {
     ChainBuildResult result;
     if (progress) {
         (*progress)(kStageWindowLookup);
@@ -1461,6 +1642,21 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
     // Descent candidate, run first for Chromium windows (below) or later as
     // the fallback; kept so neither path pays for it twice.
     std::optional<ChainCandidate> descentCand;
+    // Descent diagnostics across every attempt of this query: the slowest
+    // single call seen, and the ms spent in attempts that were discarded
+    // (a shallow first descent replaced after registration, the wait for
+    // registration, a descent/MSAA chain that lost to another source).
+    uint32_t slowestMs = 0;
+    uint32_t slowestChildren = 0;
+    uint32_t slowestDepth = 0;
+    uint32_t rejectedMs = 0;
+    const RECT virtualRect = VirtualScreenRect();
+    const int minSizePx = MinElementSizePx(MonitorDpiForRect(windowRect));
+    const auto noteDescentRejected = [&]() {
+        if (descentCand) {
+            rejectedMs += descentCand->rectMs;
+        }
+    };
     const auto runDescent = [&]() {
         if (descentCand) {
             return;
@@ -1469,17 +1665,38 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
             (*progress)(kStageDescent);
         }
         DescentState st;
-        st.cache = cache;
+        // The descent reads only bounding rectangle, offscreen and control
+        // type (see InitUiaSession's minimal descent cache): fetching the
+        // native handle for every child of a wide level (hundreds of
+        // children on a long page) is wasted provider work before the
+        // first answer. The full cache still serves the parent walk.
+        st.cache = descentCache ? descentCache : cache;
         st.all = all;
         st.pt = pt;
         st.deadline = deadline;
+        st.windowRect = windowRect;
+        st.virtualRect = virtualRect;
+        st.minSizePx = minSizePx;
+        st.includeSmallElements = includeSmallElements;
+        st.publish = publish;
+        st.onEarly = onEarly ? *onEarly : decltype(st.onEarly){};
+        PublishDescentContext(st);
+        PublishDescentPath(st);
         Descend(result.root.p, st);
+        if (static_cast<uint32_t>(st.slowestMs) > slowestMs) {
+            slowestMs = static_cast<uint32_t>(st.slowestMs);
+            slowestChildren = static_cast<uint32_t>(st.slowestChildren);
+            slowestDepth = static_cast<uint32_t>(st.slowestDepth);
+        }
         ChainCandidate cand;
         cand.rects = st.best;
         cand.uiaElements = std::move(st.bestElements);
         cand.source = kSrcDescent;
         cand.rectMs = static_cast<uint32_t>(st.rectMs);
         cand.rectCalls = static_cast<uint32_t>(st.calls);
+        cand.slowestRectMs = slowestMs;
+        cand.slowestRectChildren = slowestChildren;
+        cand.slowestRectDepth = slowestDepth;
         descentCand = std::move(cand);
     };
     // A descent chain settles the point when its leaf is a control or covers
@@ -1517,6 +1734,7 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
         fast = QueryChainViaMsaaFast(target, pt, deadline, progress);
     }
     if (fast.usable && fast.best) {
+        noteDescentRejected();  // a shallow Chromium descent ran first and lost
         winner = std::move(*fast.best);
     }
     const auto takePointLookup = [&]() {
@@ -1525,9 +1743,18 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
         }
         std::lock_guard<std::mutex> lock(pointLookup->mutex);
         if (pointLookup->succeeded && !pointLookup->rects.empty()) {
+            // The rejected attempts' cost belongs in the log: the shallow
+            // descent (and a non-winning MSAA walk) already ran.
+            noteDescentRejected();
+            if (fast.best && !fast.slowRect) {
+                rejectedMs += fast.best->rectMs;
+            }
             ChainCandidate fromPoint;
             fromPoint.rects = pointLookup->rects;
             fromPoint.source = kSrcPoint;
+            fromPoint.slowestRectMs = slowestMs;
+            fromPoint.slowestRectChildren = slowestChildren;
+            fromPoint.slowestRectDepth = slowestDepth;
             winner = std::move(fromPoint);
         }
     };
@@ -1544,16 +1771,43 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
         // Shallow Chromium result while focus registration is still pending:
         // the web accessibility tree may simply not exist yet. Wait bounded
         // (inside the tray's ~400 ms interim timing from the request) for
-        // registration, then retry the fast MSAA path once.
+        // registration, then retry the fast MSAA path once. The global point
+        // lookup thread is waiting for the same registration and may finish
+        // first: poll it during the wait and take its chain instead of then
+        // paying for a second descent plus MSAA walk sequentially (that
+        // sequence was the 530-620 ms source=point answers: descent, wait,
+        // descent again, with the rejected costs invisible in the log).
+        const auto waitStart = std::chrono::steady_clock::now();
         const auto waitDeadline =
             (std::min)(requestStart + std::chrono::milliseconds(400), deadline);
         while (std::chrono::steady_clock::now() < waitDeadline && !regDone->load() &&
                !(regFinished && regFinished->load())) {
+            takePointLookup();
+            if (winner) {
+                break;
+            }
             ::Sleep(5);
         }
-        if (regDone->load() && std::chrono::steady_clock::now() < deadline) {
+        rejectedMs += static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                  waitStart)
+                .count());
+        if (!winner && regDone->load()) {
+            // Registration just landed: give the point lookup (also unblocked
+            // by it) a short bounded chance before re-walking the descent.
+            while (!winner && pointLookup != nullptr && !pointLookup->done.load() &&
+                   std::chrono::steady_clock::now() < waitDeadline) {
+                takePointLookup();
+                if (!winner) {
+                    ::Sleep(5);
+                }
+            }
+            takePointLookup();
+        }
+        if (!winner && regDone->load() && std::chrono::steady_clock::now() < deadline) {
             result.retryUsed = true;
             // The earlier descent saw the tree before it existed: walk it again.
+            noteDescentRejected();
             descentCand.reset();
             runDescent();
             if (descentUsable()) {
@@ -1586,6 +1840,9 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
             const bool descentWins = descentLeafArea < fastLeafArea ||
                                      (descentLeafArea == fastLeafArea &&
                                       descentCand->rects.size() > fast.best->rects.size());
+            if (!descentWins) {
+                noteDescentRejected();
+            }
             winner = descentWins ? std::move(*descentCand) : std::move(*fast.best);
         } else if (fastUsable) {
             winner = std::move(*fast.best);
@@ -1602,11 +1859,21 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
     if (!winner) {
         if (auto converted = QueryChainViaUiaConversion(uia, walker, cache, result.root.p, target, pt,
                                                         deadline, fast.hits, progress)) {
+            noteDescentRejected();
+            if (fast.best && !fast.slowRect) {
+                rejectedMs += fast.best->rectMs;
+            }
             winner = std::move(*converted);
         }
     }
     takePointLookup();
     if (winner && !winner->rects.empty()) {
+        winner->rejectedMs += rejectedMs;
+        if (slowestMs > winner->slowestRectMs) {
+            winner->slowestRectMs = slowestMs;
+            winner->slowestRectChildren = slowestChildren;
+            winner->slowestRectDepth = slowestDepth;
+        }
         result.winner = std::move(*winner);
         result.hasWinner = true;
     }
@@ -1681,6 +1948,10 @@ struct UiaSession {
     bool comOk = false;
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationCacheRequest> cache;
+    // Minimal cache for the descent's FindAllBuildCache: bounding rectangle,
+    // offscreen and control type only (no native handle), so a wide level
+    // does not pay to cache a property the descent never reads.
+    ComPtr<IUIAutomationCacheRequest> descentCache;
     ComPtr<IUIAutomationCondition> all;
     ComPtr<IUIAutomationTreeWalker> walker;
 
@@ -1750,6 +2021,13 @@ void InitUiaSession(UiaSession& s, const TimeoutFailedFn& onTimeoutFailed = {}) 
     s.cache->AddProperty(UIA_IsOffscreenPropertyId);
     s.cache->AddProperty(UIA_ControlTypePropertyId);
     s.cache->AddProperty(UIA_NativeWindowHandlePropertyId);
+    if (SUCCEEDED(s.uia->CreateCacheRequest(s.descentCache.put())) && s.descentCache) {
+        s.descentCache->AddProperty(UIA_BoundingRectanglePropertyId);
+        s.descentCache->AddProperty(UIA_IsOffscreenPropertyId);
+        s.descentCache->AddProperty(UIA_ControlTypePropertyId);
+    } else {
+        s.descentCache.reset();  // the descent falls back to the full cache
+    }
     // The parent-walk walker (a true condition traverses every element).
     s.uia->CreateTreeWalker(s.all.p, s.walker.put());
     // No focus-event registration here: it runs once per helper process on its
@@ -1763,6 +2041,7 @@ void ReleaseUiaSession(UiaSession& s, bool removeHandlers = false) {
     }
     s.walker.reset();
     s.all.reset();
+    s.descentCache.reset();
     s.cache.reset();
     s.uia.reset();
     if (s.comOk) {
@@ -1784,7 +2063,9 @@ struct OutFrames {
     bool Write(uint32_t tag, HWND hwnd, const std::vector<ElementRect>& chain,
                const ElementSnapshot& snapshotIn, int32_t anchorIndex, uint32_t chainMs = 0,
                uint32_t helperStartMs = 0, uint32_t source = 0, uint32_t flags = 0,
-               uint32_t rectMs = 0, uint32_t rectCalls = 0) {
+               uint32_t rectMs = 0, uint32_t rectCalls = 0, uint32_t slowestRectMs = 0,
+               uint32_t slowestRectChildren = 0, uint32_t slowestRectDepth = 0,
+               uint32_t rejectedMs = 0, uint32_t preliminaryMs = 0) {
         ElementSnapshot snapshot = snapshotIn;
         const size_t cap = IsPrefetchSnapshotTag(tag) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
         if (snapshot.entries.size() > cap) {
@@ -1818,6 +2099,11 @@ struct OutFrames {
         header.rectMs = rectMs;
         header.rectCalls = rectCalls;
         header.sentTickMs = ::GetTickCount64();
+        header.slowestRectMs = slowestRectMs;
+        header.slowestRectChildren = slowestRectChildren;
+        header.slowestRectDepth = slowestRectDepth;
+        header.rejectedMs = rejectedMs;
+        header.preliminaryMs = preliminaryMs;
         std::lock_guard<std::mutex> lock(mutex);
         return WriteExact(out, &header, sizeof(header)) &&
                (wire.empty() ||
@@ -2306,16 +2592,13 @@ void HelperLoop(HANDLE in, HANDLE out) {
     auto frames = std::make_shared<OutFrames>();
     frames->out = out;
     frames->WriteProgress(kStageProcessCreated, 0, nullptr);
-    // Focus registration on its own thread, started now so healthy Chromium
-    // behaviour (the web accessibility tree building promptly) is unchanged,
-    // but never on the path to the first answer.
     auto regState = std::make_shared<RegistrationState>();
     regState->wake = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    try {
-        std::thread(RegistrationMain, frames, regState).detach();
-    } catch (...) {
-        regState->finished.store(true);
-    }
+    // The request session is created first: session creation is serialized
+    // (concurrent first CUIAutomation8 creations intermittently fail), so
+    // spawning the registration thread first made helper-ready wait for two
+    // creations. The registration thread starts right after, still off the
+    // path to the first answer, and its own creation queues behind this one.
     UiaSession session;
     InitUiaSession(session, TimeoutFailedReporter(frames));
     frames->WriteProgress(
@@ -2324,6 +2607,14 @@ void HelperLoop(HANDLE in, HANDLE out) {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - helperStart)
                 .count()),
         nullptr);
+    // Focus registration on its own thread, so healthy Chromium behaviour
+    // (the web accessibility tree building promptly) is unchanged, but never
+    // on the path to the first answer.
+    try {
+        std::thread(RegistrationMain, frames, regState).detach();
+    } catch (...) {
+        regState->finished.store(true);
+    }
     std::shared_ptr<PrefetchControl> prefetchCtrl;
     std::thread prefetchThread;
     bool firstRealQueryServed = false;
@@ -2430,12 +2721,106 @@ void HelperLoop(HANDLE in, HANDLE out) {
                                               .count()),
                     reqHwnd);
             };
+            // Preliminary frames for this request: the early answer fires
+            // synchronously from inside the descent the moment its prefix
+            // proves the default fixed; the watcher thread sends the
+            // time-based partial answer from the published descent path if
+            // a call is still in flight at kPartialAnswerAfter. Exactly one
+            // preliminary frame per request (first one wins), and none once
+            // the complete answer is on its way.
+            auto publish = std::make_shared<DescentPublish>();
+            auto prelimSent = std::make_shared<std::atomic<bool>>(false);
+            auto completeSent = std::make_shared<std::atomic<bool>>(false);
+            const bool includeSmallElements = (req.reserved & kWireRequestLargeOnly) == 0;
+            std::function<void(const std::vector<ElementRect>&, uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t)>
+                onEarly = [frames, prelimSent, completeSent, reqHwnd, requestStart,
+                           helperStart](const std::vector<ElementRect>& prefix, uint32_t rectMs,
+                                        uint32_t rectCalls, uint32_t slowestMs,
+                                        uint32_t slowestChildren, uint32_t slowestDepth) {
+                    if (completeSent->load() || prelimSent->exchange(true)) {
+                        return;
+                    }
+                    const uint32_t prelimMs = static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - requestStart)
+                            .count());
+                    const uint32_t helperStartMsInner = static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(requestStart -
+                                                                              helperStart)
+                            .count());
+                    std::vector<ElementRect> elements = prefix;
+                    if (elements.size() > kMaxWireRects) {
+                        elements.resize(kMaxWireRects);
+                    }
+                    frames->Write(kWireReplyEarly, reqHwnd, elements, ElementSnapshot{},
+                                  SnapshotAnchorIndex(elements), prelimMs, helperStartMsInner,
+                                  kSrcDescent, 0, rectMs, rectCalls, slowestMs, slowestChildren,
+                                  slowestDepth, 0, prelimMs);
+                };
+            try {
+                std::thread([frames, publish, prelimSent, completeSent, reqHwnd, requestStart,
+                             helperStart]() {
+                    while (!publish->done.load() && !completeSent->load()) {
+                        if (prelimSent->load()) {
+                            return;
+                        }
+                        if (std::chrono::steady_clock::now() >=
+                            requestStart + kPartialAnswerAfter) {
+                            std::vector<ElementRect> path;
+                            RECT win{}, virt{};
+                            int minSize = kMinElementSizeDip;
+                            bool inclSmall = true;
+                            {
+                                std::lock_guard<std::mutex> lock(publish->mutex);
+                                path = publish->path;
+                                win = publish->windowRect;
+                                virt = publish->virtualRect;
+                                minSize = publish->minSizePx;
+                                inclSmall = publish->includeSmallElements;
+                            }
+                            if (!path.empty() && !completeSent->load()) {
+                                const ElementChain chain = BuildElementChainLevels(
+                                    win, path, virt, minSize, inclSmall);
+                                bool hasLarge = false;
+                                for (size_t i = 1; i < chain.size(); ++i) {
+                                    hasLarge = hasLarge || chain[i].mayBeDefault;
+                                }
+                                if (hasLarge && !prelimSent->exchange(true)) {
+                                    const uint32_t prelimMs = static_cast<uint32_t>(
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - requestStart)
+                                            .count());
+                                    const uint32_t helperStartMsInner = static_cast<uint32_t>(
+                                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            requestStart - helperStart)
+                                            .count());
+                                    if (path.size() > kMaxWireRects) {
+                                        path.resize(kMaxWireRects);
+                                    }
+                                    frames->Write(kWireReplyDescentPartial, reqHwnd, path,
+                                                  ElementSnapshot{}, SnapshotAnchorIndex(path),
+                                                  prelimMs, helperStartMsInner, kSrcDescent, 0, 0, 0,
+                                                  0, 0, 0, 0, prelimMs);
+                                }
+                            }
+                            return;  // one chance at the deadline
+                        }
+                        ::Sleep(5);
+                    }
+                }).detach();
+            } catch (...) {
+                // No watcher: the early answer and the complete answer still work.
+            }
             chainResult = BuildChainOnly(session.uia.p, session.cache.p, session.all.p,
                                          session.walker ? session.walker.p : nullptr, reqHwnd, reqPt,
                                          requestStart + kQueryBudget, &progress,
                                          usePointLookup ? pointState.get() : nullptr,
                                          requestStart + std::chrono::milliseconds(180), &regState->done,
-                                         &regState->finished, requestStart);
+                                         &regState->finished, requestStart, session.descentCache.p,
+                                         publish, &onEarly, includeSmallElements);
+            publish->done.store(true);
+            completeSent->store(true);
         }
         const uint32_t chainMs = static_cast<uint32_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
@@ -2454,7 +2839,11 @@ void HelperLoop(HANDLE in, HANDLE out) {
         if (!frames->Write(kWireReplyReal, reqHwnd, elements, ElementSnapshot{}, anchorIndex, chainMs,
                            helperStartMs, source, flags,
                            chainResult.hasWinner ? chainResult.winner.rectMs : 0,
-                           chainResult.hasWinner ? chainResult.winner.rectCalls : 0)) {
+                           chainResult.hasWinner ? chainResult.winner.rectCalls : 0,
+                           chainResult.hasWinner ? chainResult.winner.slowestRectMs : 0,
+                           chainResult.hasWinner ? chainResult.winner.slowestRectChildren : 0,
+                           chainResult.hasWinner ? chainResult.winner.slowestRectDepth : 0,
+                           chainResult.hasWinner ? chainResult.winner.rejectedMs : 0)) {
             break;
         }
         // Reply written: the idle gap for resuming prefetch runs from here.
@@ -2709,6 +3098,7 @@ struct ElementProbe::State {
         HWND hwnd = nullptr;
         POINT pt{};
         bool wantSnapshot = false;
+        bool includeSmallElements = true;
     };
     struct PendingPrefetch {
         std::vector<WindowSnapRect> windows;
@@ -2763,6 +3153,11 @@ struct HelperFrame {
     uint32_t rectMs = 0;
     uint32_t rectCalls = 0;
     uint64_t sentTickMs = 0;
+    uint32_t slowestRectMs = 0;
+    uint32_t slowestRectChildren = 0;
+    uint32_t slowestRectDepth = 0;
+    uint32_t rejectedMs = 0;
+    uint32_t preliminaryMs = 0;
 };
 
 // Buffered reader for the overlapped reply pipe. Frames arrive as a stream (a real
@@ -2852,7 +3247,8 @@ public:
         }
         const size_t snapCap =
             IsPrefetchSnapshotTag(header.reserved) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
-        if ((header.reserved > kWireReplyPrefetchPartial && header.reserved != kWireReplySnapshot) ||
+        if ((header.reserved > kWireReplyPrefetchPartial && header.reserved != kWireReplySnapshot &&
+             header.reserved != kWireReplyEarly && header.reserved != kWireReplyDescentPartial) ||
             header.chainCount > kMaxWireRects ||
             header.snapshotCount > snapCap ||
             (header.reserved == kWireReplyPrefetchEnd && (header.chainCount > 0 || header.snapshotCount > 0))) {
@@ -2884,6 +3280,11 @@ public:
         frame.rectMs = header.rectMs;
         frame.rectCalls = header.rectCalls;
         frame.sentTickMs = header.sentTickMs;
+        frame.slowestRectMs = header.slowestRectMs;
+        frame.slowestRectChildren = header.slowestRectChildren;
+        frame.slowestRectDepth = header.slowestRectDepth;
+        frame.rejectedMs = header.rejectedMs;
+        frame.preliminaryMs = header.preliminaryMs;
         frame.elements.reserve(header.chainCount);
         for (uint32_t i = 0; i < header.chainCount; ++i) {
             frame.elements.push_back(ElementRect{wire[i].rc, KindFromWire(wire[i].kind)});
@@ -3221,6 +3622,42 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         }
         deliver(std::move(res));
     };
+    // Early/partial descent frame for a request still in flight: delivered
+    // as a preliminary result (the complete answer follows as a normal real
+    // frame). The point is the request's point when known (the performReal
+    // path); demultiplexed late frames fall back to the leaf centre.
+    const auto deliverPreliminaryFrame = [&](const HelperFrame& frame, POINT knownPt) {
+        ElementProbeResult res;
+        res.hwnd = frame.hwnd;
+        res.point = knownPt;
+        if ((res.point.x == 0 && res.point.y == 0) && !frame.elements.empty()) {
+            const RECT& leaf = frame.elements.back().rect;
+            res.point = POINT{(leaf.left + leaf.right) / 2, (leaf.top + leaf.bottom) / 2};
+        }
+        res.isEarlyAnswer = frame.tag == kWireReplyEarly;
+        res.isPartialAnswer = frame.tag == kWireReplyDescentPartial;
+        res.elements = frame.elements;
+        res.source = frame.source;
+        res.chainMs = frame.chainMs;
+        res.helperStartMs = frame.helperStartMs;
+        res.retryUsed = (frame.flags & kWireFlagRetry) != 0;
+        res.rectQueryMs = frame.rectMs;
+        res.rectQueryCalls = frame.rectCalls;
+        res.answerSentTickMs = frame.sentTickMs;
+        res.answerReceivedTickMs = ::GetTickCount64();
+        res.helperSpawnedTickMs = st->helperSpawnedTickMs.load();
+        res.helperReadyTickMs = st->helperReadyTickMs.load();
+        res.slowestRectMs = frame.slowestRectMs;
+        res.slowestRectChildren = frame.slowestRectChildren;
+        res.slowestRectDepth = frame.slowestRectDepth;
+        res.rejectedMs = frame.rejectedMs;
+        res.preliminaryMs = frame.preliminaryMs;
+        deliver(std::move(res));
+    };
+    const auto isPreliminaryTag = [](uint32_t tag) {
+        return tag == kWireReplyEarly || tag == kWireReplyDescentPartial;
+    };
+
     // Takes the pending real request (adjusting the fresh-snapshot rule) or nullopt.
     // Caller must hold st->mutex. A new target window always wants a fresh snapshot
     // (the helper's cache is keyed by window, and the overlay dropped the previous
@@ -3251,7 +3688,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         auto requestStart = std::chrono::steady_clock::now();
         if (session.process) {
             WireRequest wire;
-            wire.reserved = req.wantSnapshot ? kWireRequestWantSnapshot : 0;
+            wire.reserved = (req.wantSnapshot ? kWireRequestWantSnapshot : 0) |
+                            (req.includeSmallElements ? 0 : kWireRequestLargeOnly);
             wire.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.hwnd));
             wire.x = req.pt.x;
             wire.y = req.pt.y;
@@ -3263,14 +3701,22 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                                       (session.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout);
                 const auto interimAt = requestStart + kInterimFallbackDelay;
                 bool interimDelivered = false;
+                // A preliminary (early/partial) frame already carries a
+                // region-level prefix for this request: the Win32 interim
+                // fallback must not overwrite it with a coarser chain.
+                bool preliminaryDelivered = false;
                 while (!st->stop.load() && std::chrono::steady_clock::now() < deadline) {
                     // Slice the wait at the interim point so the Win32 fallback
                     // can be delivered on time without closing the helper.
-                    const auto sliceDeadline = (!interimDelivered && interimAt < deadline) ? interimAt : deadline;
+                    const auto sliceDeadline =
+                        (!interimDelivered && !preliminaryDelivered && interimAt < deadline)
+                            ? interimAt
+                            : deadline;
                     HelperFrame frame;
                     const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
                     if (status != FrameReadStatus::Frame) {
                         if (status == FrameReadStatus::Timeout && !interimDelivered &&
+                            !preliminaryDelivered &&
                             std::chrono::steady_clock::now() >= interimAt && !st->stop.load()) {
                             // No real answer yet ~400 ms after the request:
                             // deliver the Win32 fallback as an interim result
@@ -3300,6 +3746,13 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                         deliverEndFrame();
                         continue;
                     }
+                    if (isPreliminaryTag(frame.tag)) {
+                        // Early/partial prefix for this very request: deliver
+                        // it and keep waiting for the complete answer.
+                        deliverPreliminaryFrame(frame, req.pt);
+                        preliminaryDelivered = true;
+                        continue;
+                    }
                     if (frame.tag == kWireReplySnapshot) {
                         // The previous answer's late snapshot, interrupted or not.
                         deliverSnapshotFrame(frame, req.pt);
@@ -3313,6 +3766,10 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                     res.retryUsed = (frame.flags & kWireFlagRetry) != 0;
                     res.rectQueryMs = frame.rectMs;
                     res.rectQueryCalls = frame.rectCalls;
+                    res.slowestRectMs = frame.slowestRectMs;
+                    res.slowestRectChildren = frame.slowestRectChildren;
+                    res.slowestRectDepth = frame.slowestRectDepth;
+                    res.rejectedMs = frame.rejectedMs;
                     res.answerSentTickMs = frame.sentTickMs;
                     res.answerReceivedTickMs = ::GetTickCount64();
                     res.helperSpawnedTickMs = st->helperSpawnedTickMs.load();
@@ -3334,7 +3791,12 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                                               std::to_wstring(frame.rectCalls) +
                                               L", rectMs=" + std::to_wstring(frame.rectMs) +
                                               L", retry=" + std::to_wstring(res.retryUsed ? 1 : 0) +
-                                              L", snapshot=pending");
+                                              L", slowest=" + std::to_wstring(frame.slowestRectMs) +
+                                              L"ms/" + std::to_wstring(frame.slowestRectChildren) +
+                                              L"children@d" +
+                                              std::to_wstring(frame.slowestRectDepth) +
+                                              L", rejected=" + std::to_wstring(frame.rejectedMs) +
+                                              L"ms, snapshot=pending");
                     }
                     answered = true;
                     break;
@@ -3449,6 +3911,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 return;
             } else if (frame.tag == kWireReplySnapshot) {
                 deliverSnapshotFrame(frame, POINT{});
+            } else if (isPreliminaryTag(frame.tag)) {
+                deliverPreliminaryFrame(frame, POINT{});
             } else {
                 // A real answer with no request outstanding cannot happen (real
                 // frames only follow real requests); deliver it rather than lose it.
@@ -3526,6 +3990,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                     deliverEndFrame();
                 } else if (frame.tag == kWireReplySnapshot) {
                     deliverSnapshotFrame(frame, POINT{});
+                } else if (isPreliminaryTag(frame.tag)) {
+                    deliverPreliminaryFrame(frame, POINT{});
                 } else {
                     ElementProbeResult res;
                     res.hwnd = frame.hwnd;
@@ -3634,7 +4100,8 @@ bool ElementProbe::Prewarm() {
     return true;
 }
 
-void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot) {
+void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot,
+                           bool includeSmallElements) {
     if (!state_ || !targetWindow) {
         return;
     }
@@ -3643,7 +4110,8 @@ void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot)
         if (state_->stop.load()) {
             return;
         }
-        state_->pending = State::PendingRequest{targetWindow, screenPt, wantSnapshot};
+        state_->pending =
+            State::PendingRequest{targetWindow, screenPt, wantSnapshot, includeSmallElements};
     }
     state_->cv.notify_all();
 }

@@ -821,6 +821,18 @@ bool CaptureOverlay::Start(
     firstAnswerLevels_ = 0;
     firstAnswerRectCalls_ = 0;
     firstAnswerRectMs_ = 0;
+    firstAnswerSlowestMs_ = 0;
+    firstAnswerSlowestChildren_ = 0;
+    firstAnswerSlowestDepth_ = 0;
+    firstAnswerRejectedMs_ = 0;
+    preliminaryApplied_ = false;
+    firstFrameKind_ = L"none";
+    firstFrameSentTickMs_ = 0;
+    firstFramePrelimMs_ = 0;
+    firstFrameLevels_ = 0;
+    firstFrameElement_ = false;
+    completeChangedHighlight_ = false;
+    completeChangedKnown_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -1044,6 +1056,13 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_TIMER:
             if (wParam == kTimerRevealCap) {
                 revealTimerArmed_ = false;
+                if (awaitingReveal_) {
+                    // Prefer a queued preliminary/complete answer over the
+                    // window level: drain pending results first (an early or
+                    // partial frame reveals with its region-level prefix).
+                    while (awaitingReveal_ && ApplyElementResult()) {
+                    }
+                }
                 if (awaitingReveal_) {
                     // Bounded hidden wait expired with no applied answer (slow/hung
                     // helper): show the overlay with the logical window-level highlight
@@ -1809,6 +1828,7 @@ void CaptureOverlay::Finish(CaptureResult result) {
     mouseDown_ = false;
     dragging_ = false;
     probe_.Stop();
+    LogCaptureTiming(true);
     LogHoverSummary();
 
     if (hwnd_ && ::GetCapture() == hwnd_) {
@@ -1949,6 +1969,18 @@ void CaptureOverlay::CleanupResources() noexcept {
     firstAnswerLevels_ = 0;
     firstAnswerRectCalls_ = 0;
     firstAnswerRectMs_ = 0;
+    firstAnswerSlowestMs_ = 0;
+    firstAnswerSlowestChildren_ = 0;
+    firstAnswerSlowestDepth_ = 0;
+    firstAnswerRejectedMs_ = 0;
+    preliminaryApplied_ = false;
+    firstFrameKind_ = L"none";
+    firstFrameSentTickMs_ = 0;
+    firstFramePrelimMs_ = 0;
+    firstFrameLevels_ = 0;
+    firstFrameElement_ = false;
+    completeChangedHighlight_ = false;
+    completeChangedKnown_ = false;
     chain_.clear();
     chain_.shrink_to_fit();
     chainHasDisplay_ = false;
@@ -1975,6 +2007,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
         chainHwnd_ = nullptr;
         chain_.clear();
         chainFromInterim_ = false;
+        preliminaryApplied_ = false;
         snapshot_ = ElementSnapshot{};
         snapshotHwnd_ = nullptr;
         chainHasDisplay_ = false;
@@ -2004,6 +2037,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     windowChanged = true;
                     chainHwnd_ = snap->hwnd;
                     chainFromInterim_ = false;
+                    preliminaryApplied_ = false;
                     snapshot_ = ElementSnapshot{};
                     snapshotHwnd_ = nullptr;
                     chain_ = WithDisplayLevel(
@@ -2066,7 +2100,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     if (!resolvedLocally) {
                         ++stats_.probeRequests;
                     }
-                    probe_.Request(snap->hwnd, screenPt, !snapHit);
+                    probe_.Request(snap->hwnd, screenPt, !snapHit, snapSmallElements_);
                 }
                 if (resolvedLocally) {
                     ++stats_.localResolutions;
@@ -2095,6 +2129,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             if (!sameWindow) {
                 chainHwnd_ = snap->hwnd;
                 chainFromInterim_ = false;
+                preliminaryApplied_ = false;
                 snapshot_ = ElementSnapshot{};
                 snapshotHwnd_ = nullptr;
                 chain_ = WithDisplayLevel(
@@ -2134,6 +2169,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     chainHwnd_ = nullptr;
     chain_.clear();
     chainFromInterim_ = false;
+    preliminaryApplied_ = false;
     snapshot_ = ElementSnapshot{};
     snapshotHwnd_ = nullptr;
     chainHasDisplay_ = false;
@@ -2375,7 +2411,14 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         (res.point.x != lastRequestPt_.x || res.point.y != lastRequestPt_.y)) {
         return false;
     }
-    if (!res.isInterim && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
+    // An early/partial descent prefix is already showing (or about to): the
+    // coarse Win32 interim fallback must never overwrite it. The complete
+    // answer for the same request still follows and refines it.
+    const bool preliminary = res.isEarlyAnswer || res.isPartialAnswer;
+    if (res.isInterim && preliminaryApplied_) {
+        return false;
+    }
+    if (!res.isInterim && !preliminary && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
         res.point.y == lastRequestPt_.y && stats_.roundTripMs.size() < 4096) {
         stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
         lastRequestAtMs_ = 0;  // one sample per request
@@ -2421,10 +2464,14 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
             return false;  // keep the chain and level in hand; the next answer decides again
         }
     }
+    const RECT prevHoverBeforeApply = hoverRect_;
+    const bool wasRevealedBeforeApply = revealed_;
     chain_ = std::move(next);
     chainHasDisplay_ = nextHasDisplay;
     // Remember this answer's anchor for matching its late snapshot frame.
-    {
+    // Preliminary prefixes carry no snapshot frame of their own (the
+    // complete answer's does), so they must not move the anchor either.
+    if (!res.isInterim && !preliminary) {
         const int anchorIdx = SnapshotAnchorIndex(res.elements);
         if (anchorIdx >= 0 && anchorIdx < static_cast<int>(res.elements.size())) {
             lastAnswerAnchorRect_ = res.elements[static_cast<size_t>(anchorIdx)].rect;
@@ -2460,8 +2507,12 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     // answer: it neither counts as one in the statistics nor starts the
     // prefetch, and the real answer that follows still can (and must not be
     // widen-blocked against the interim chain, see WouldWidenHighlight).
-    const bool firstAnswer = !firstProbeAnswerApplied_ && !res.isInterim;
-    if (!res.isInterim) {
+    // The same holds for an early/partial prefix: it paints and may reveal,
+    // but only the complete answer counts as the first answer (statistics,
+    // prefetch trigger, timing-log completion).
+    const bool complete = !res.isInterim && !preliminary;
+    const bool firstAnswer = !firstProbeAnswerApplied_ && complete;
+    if (complete) {
         firstProbeAnswerApplied_ = true;
     }
     if (firstAnswer) {
@@ -2473,12 +2524,48 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         firstAnswerLevels_ = static_cast<uint32_t>(res.elements.size());
         firstAnswerRectCalls_ = res.rectQueryCalls;
         firstAnswerRectMs_ = res.rectQueryMs;
+        firstAnswerSlowestMs_ = res.slowestRectMs;
+        firstAnswerSlowestChildren_ = res.slowestRectChildren;
+        firstAnswerSlowestDepth_ = res.slowestRectDepth;
+        firstAnswerRejectedMs_ = res.rejectedMs;
     }
-    chainFromInterim_ = res.isInterim;
+    chainFromInterim_ = res.isInterim || preliminary;
+    preliminaryApplied_ = preliminary || (res.isInterim && preliminaryApplied_);
     ClearHighlightHold();
     RefreshHoverFromChain();
+    // Record what the first visible frame will be (the reveal below).
+    if (awaitingReveal_ && ::wcscmp(firstFrameKind_, L"none") == 0) {
+        firstFrameKind_ = res.isEarlyAnswer ? L"early"
+                            : res.isPartialAnswer ? L"partial"
+                            : res.isInterim ? L"interim"
+                                            : L"complete";
+        firstFrameSentTickMs_ = res.answerSentTickMs != 0 ? res.answerSentTickMs
+                                                          : res.answerReceivedTickMs;
+        firstFramePrelimMs_ = res.preliminaryMs;
+        firstFrameLevels_ = static_cast<uint32_t>(res.elements.size());
+        const int winIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+        firstFrameElement_ = !chain_.empty() &&
+                             ::EqualRect(&hoverRect_, &chain_[static_cast<size_t>(winIdx)].rect) == FALSE;
+    }
+    // Did the complete answer move the already-visible highlight? (An early
+    // answer proves it cannot; a partial may refine it, never widen it --
+    // WouldWidenHighlight above already refused a wider-only change.)
+    if (complete && wasRevealedBeforeApply && !completeChangedKnown_) {
+        completeChangedHighlight_ =
+            ::EqualRect(&prevHoverBeforeApply, &hoverRect_) == FALSE;
+        completeChangedKnown_ = true;
+    }
     if (awaitingReveal_) {
-        RevealOverlay(res.isInterim ? RevealReason::InterimFallback : RevealReason::ProbeAnswer);
+        RevealOverlay(res.isEarlyAnswer ? RevealReason::EarlyAnswer
+                        : res.isPartialAnswer ? RevealReason::PartialAnswer
+                        : res.isInterim ? RevealReason::InterimFallback
+                                        : RevealReason::ProbeAnswer);
+    }
+    if (complete) {
+        // The timing line is logged once the first complete answer has
+        // arrived (or the capture ends); LogCaptureTiming itself waits for
+        // the first paint when none has happened yet.
+        LogCaptureTiming();
     }
     if (firstAnswer && !prefetchRequested_) {
         // The reveal path is unchanged (the first answer above was served first and
@@ -2549,6 +2636,8 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         case RevealReason::ProbeAnswer: how = L"probe answer"; break;
         case RevealReason::CapTimer: how = L"reveal cap timer"; break;
         case RevealReason::InterimFallback: how = L"interim fallback"; break;
+        case RevealReason::EarlyAnswer: how = L"early answer"; break;
+        case RevealReason::PartialAnswer: how = L"partial answer"; break;
     }
     LogInfo(
         L"overlay",
@@ -2556,14 +2645,26 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
             L" ms after start, foreground=" + (::GetForegroundWindow() == hwnd_ ? L"overlay" : L"other"));
 }
 
-void CaptureOverlay::LogCaptureTiming() {
+void CaptureOverlay::LogCaptureTiming(bool force) {
     if (timingLogged_) {
         return;
     }
-    timingLogged_ = true;
     if (!deferredReveal_ && !firstProbeAnswerApplied_) {
+        timingLogged_ = true;
         return;  // no probe wait happened (desktop/taskbar/regions off)
     }
+    if (!force) {
+        // Logged once, when the first complete answer has arrived (or the
+        // capture ends via Finish): an early/partial/interim/cap first frame
+        // must not produce the line with the answer fields still zero.
+        if (deferredReveal_ && !firstProbeAnswerApplied_) {
+            return;
+        }
+        if (firstPaintTickMs_ == 0) {
+            return;  // the paint handler calls again once the frame is shown
+        }
+    }
+    timingLogged_ = true;
     // All times relative to the hotkey tick (the app's anchor), falling back
     // to this capture's Start tick. 0 means the stage never happened (for
     // example a cap reveal before any answer). No window titles or contents.
@@ -2582,14 +2683,19 @@ void CaptureOverlay::LogCaptureTiming() {
         case 4: sourceName = L"point"; break;
         default: break;
     }
-    // The first visible frame was at element level when the shown highlight
-    // is an inner level of the chain, not the window level itself.
-    bool firstFrameElement = false;
-    if (!chain_.empty() && RectWidth(hoverRect_) > 0) {
+    // The first visible frame was at element level when the highlight it
+    // showed was an inner level of the chain, not the window level itself
+    // (recorded at reveal time; the chain may have refined since).
+    bool firstFrameElement = firstFrameElement_;
+    if (::wcscmp(firstFrameKind_, L"none") == 0 && !chain_.empty() && RectWidth(hoverRect_) > 0) {
         const int winIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
         firstFrameElement =
             ::EqualRect(&hoverRect_, &chain_[static_cast<size_t>(winIdx)].rect) == FALSE;
     }
+    const wchar_t* completeChanged = !completeChangedKnown_
+                                         ? L"na"
+                                         : completeChangedHighlight_ ? L"yes"
+                                                                   : L"no";
     LogInfo(
         L"overlay",
         L"capture timing: grabbed=" + std::to_wstring(rel(grabbedTickMs_)) +
@@ -2606,6 +2712,15 @@ void CaptureOverlay::LogCaptureTiming() {
             L" levels=" + std::to_wstring(firstAnswerLevels_) +
             L" rectCalls=" + std::to_wstring(firstAnswerRectCalls_) +
             L" rectMs=" + std::to_wstring(firstAnswerRectMs_) +
+            L" firstFrame=" + std::wstring(firstFrameKind_) + L"@" +
+            std::to_wstring(rel64(firstFrameSentTickMs_)) +
+            L" firstFrameLevels=" + std::to_wstring(firstFrameLevels_) +
+            L" prelimMs=" + std::to_wstring(firstFramePrelimMs_) +
+            L" slowest=" + std::to_wstring(firstAnswerSlowestMs_) + L"ms/" +
+            std::to_wstring(firstAnswerSlowestChildren_) + L"children@d" +
+            std::to_wstring(firstAnswerSlowestDepth_) +
+            L" rejected=" + std::to_wstring(firstAnswerRejectedMs_) +
+            L" completeChanged=" + completeChanged +
             L" firstFrameElement=" + (firstFrameElement ? L"yes" : L"no"));
 }
 
@@ -2688,6 +2803,23 @@ void CaptureOverlay::RevealOverlay(RevealReason reason) {
     if (revealed_ || !hwnd_) {
         return;
     }
+    // First-frame record for reveals that carry no probe answer of their own
+    // (cap timer, final target, immediate): ApplyProbeResult already
+    // recorded early/partial/complete/interim kinds before calling here.
+    if (::wcscmp(firstFrameKind_, L"none") == 0) {
+        firstFrameKind_ = reason == RevealReason::CapTimer ? L"cap"
+                        : reason == RevealReason::InterimFallback ? L"interim"
+                        : reason == RevealReason::EarlyAnswer ? L"early"
+                        : reason == RevealReason::PartialAnswer ? L"partial"
+                        : reason == RevealReason::ProbeAnswer ? L"complete"
+                                                              : L"final";
+        firstFrameLevels_ = static_cast<uint32_t>(chain_.size());
+        if (!chain_.empty() && RectWidth(hoverRect_) > 0) {
+            const int winIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+            firstFrameElement_ =
+                ::EqualRect(&hoverRect_, &chain_[static_cast<size_t>(winIdx)].rect) == FALSE;
+        }
+    }
     revealCalledTickMs_ = NowMs();
     awaitingReveal_ = false;
     revealed_ = true;
@@ -2722,7 +2854,11 @@ void CaptureOverlay::PollCursorWhileHidden() {
     // hidden (which re-requests latest-wins in UpdateHoverAt) cannot restart the wait.
     // This also bounds the hidden wait if the cap timer itself could not be armed.
     if (startedAtMs_ != 0 && NowMs() - startedAtMs_ >= kRevealCapMs) {
-        RevealOverlay(RevealReason::CapTimer);
+        while (awaitingReveal_ && ApplyElementResult()) {
+        }
+        if (awaitingReveal_) {
+            RevealOverlay(RevealReason::CapTimer);
+        }
         return;
     }
     POINT pt{};

@@ -84,6 +84,11 @@ struct WireReplyHeader {
     uint32_t rectMs = 0;
     uint32_t rectCalls = 0;
     uint64_t sentTickMs = 0;
+    uint32_t slowestRectMs = 0;
+    uint32_t slowestRectChildren = 0;
+    uint32_t slowestRectDepth = 0;
+    uint32_t rejectedMs = 0;
+    uint32_t preliminaryMs = 0;
 };
 struct WireSnapshotElement {
     RECT rc{};

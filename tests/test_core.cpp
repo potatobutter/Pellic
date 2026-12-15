@@ -3470,8 +3470,10 @@ void TestElementSnapLogic() {
             return pellic::RectForLevelsUp(chain, pellic::DefaultLevelsUp(chain, pt));
         };
         const RECT third{100, 160, 900, 720};
-        ASSERT_TRUE(::EqualRect(&defRect(threeLarge), &third) != FALSE);
-        ASSERT_TRUE(::EqualRect(&defRect(deeper), &third) != FALSE);
+        const RECT defPrefix = defRect(threeLarge);
+        const RECT defDeeper = defRect(deeper);
+        ASSERT_TRUE(::EqualRect(&defPrefix, &third) != FALSE);
+        ASSERT_TRUE(::EqualRect(&defDeeper, &third) != FALSE);
         // Fewer than three large levels: a deeper large region could still win.
         const std::vector<pellic::ElementRect> twoLarge(threeLarge.begin(), threeLarge.begin() + 2);
         ASSERT_TRUE(!pellic::DefaultFixedByPrefix(w, w, pt, twoLarge, 120, true, true));
