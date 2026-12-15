@@ -2758,7 +2758,14 @@ void HelperLoop(HANDLE in, HANDLE out) {
                                   kSrcDescent, 0, rectMs, rectCalls, slowestMs, slowestChildren,
                                   slowestDepth, 0, prelimMs);
                 };
+            // Test-only: PELLIC_ELEMENT_PROBE_NO_PARTIAL_WATCHER=1 disables the
+            // watcher so the early-answer test is deterministic on slow harnesses.
+            wchar_t noWatcherBuf[4]{};
+            const bool watcherDisabled =
+                ::GetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_NO_PARTIAL_WATCHER", noWatcherBuf, 4) == 1 &&
+                noWatcherBuf[0] == L'1';
             try {
+                if (!watcherDisabled) {
                 std::thread([frames, publish, prelimSent, completeSent, reqHwnd, requestStart,
                              helperStart]() {
                     while (!publish->done.load() && !completeSent->load()) {
@@ -2802,13 +2809,19 @@ void HelperLoop(HANDLE in, HANDLE out) {
                                                   ElementSnapshot{}, SnapshotAnchorIndex(path),
                                                   prelimMs, helperStartMsInner, kSrcDescent, 0, 0, 0,
                                                   0, 0, 0, 0, prelimMs);
+                                    return;
                                 }
                             }
-                            return;  // one chance at the deadline
+                            // No usable prefix yet (the first call is still
+                            // in flight): keep polling -- a level landing at
+                            // 350 ms still beats the reveal cap, and the
+                            // done/complete checks above end the wait when
+                            // the complete answer goes out.
                         }
                         ::Sleep(5);
                     }
                 }).detach();
+                }
             } catch (...) {
                 // No watcher: the early answer and the complete answer still work.
             }

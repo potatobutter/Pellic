@@ -1942,7 +1942,7 @@ void TestSnapshotWalkInterruptedByRequest(HINSTANCE hInst) {
         if (!probe.TakeResult(one)) {
             continue;
         }
-        if (one.isSnapshotFrame || one.isInterim) {
+        if (one.isSnapshotFrame || one.isInterim || one.isEarlyAnswer || one.isPartialAnswer) {
             continue;
         }
         if (firstAt == 0) {
@@ -2080,7 +2080,8 @@ void TestSlowRectFirstAnswer(HINSTANCE hInst, const wchar_t* className, const wc
     while (::GetTickCount64() - t0 < 8000) {
         PumpMessages(10);
         pellic::ElementProbeResult one;
-        if (!probe.TakeResult(one) || one.isSnapshotFrame || one.isInterim || one.isPrefetch) {
+        if (!probe.TakeResult(one) || one.isSnapshotFrame || one.isInterim || one.isPrefetch ||
+            one.isEarlyAnswer || one.isPartialAnswer) {
             continue;
         }
         if (one.source == 0) {
@@ -2113,6 +2114,214 @@ void TestSlowRectFirstAnswer(HINSTANCE hInst, const wchar_t* className, const wc
     ::DestroyWindow(msgWnd);
     ::DestroyWindow(win);
     PumpMessages(30);
+}
+
+// Preliminary descent answers from the real helper, driven by the injected
+// per-call descent delay (PELLIC_ELEMENT_PROBE_DESCENT_DELAY_MS /
+// _PER_CHILD_MS). Early: three nested large panes prove the default after
+// three FindAll calls, before the deeper levels are walked. Partial: only
+// two large levels precede a wide level whose call blocks past the 300 ms
+// watcher deadline, so the published prefix answers first. Both assert
+// ordering (preliminary before complete) and that the default rectangle of
+// the preliminary equals the complete answer's -- no absolute timings.
+void TestDescentPreliminaryAnswers(HINSTANCE hInst) {
+    std::printf("Running TestDescentPreliminaryAnswers...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("descent preliminary answers");
+        return;
+    }
+    const RECT virtualRect{::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+                           ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                           ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    const auto defaultRectOf = [&](HWND win, const pellic::ElementProbeResult& res) {
+        const int minSize = pellic::MinElementSizePx(::GetDpiForWindow(win));
+        const auto chain = pellic::BuildElementChainLevels(res.elements.empty() ? RECT{} : [&] {
+            RECT wr{};
+            ::GetWindowRect(win, &wr);
+            return wr;
+        }(), res.elements, virtualRect, minSize, true);
+        return pellic::RectForLevelsUp(chain, pellic::DefaultLevelsUp(chain, res.point));
+    };
+    const auto runScenario = [&](HWND win, HWND cover, POINT pt, const wchar_t* perCall,
+                                 const wchar_t* perChild, bool expectEarly) {
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_MS", perCall);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", perChild);
+        // The early scenario disables the partial watcher: on a slow harness
+        // each real FindAll can outlast the 300 ms partial deadline, which
+        // would (correctly) answer partial first and mask the early path.
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_NO_PARTIAL_WATCHER", expectEarly ? L"1" : nullptr);
+        HWND msgWnd = ::CreateWindowExW(0, L"Chrome_WidgetWin_Prelim", L"msg", WS_POPUP, -3000, -3000, 10,
+                                        10, nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(msgWnd != nullptr);
+        pellic::ElementProbe probe;
+        pellic::ElementProbeResult preliminary;
+        pellic::ElementProbeResult complete;
+        bool gotPrelim = false;
+        bool gotComplete = false;
+        int prelimCount = 0;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        const ULONGLONG t0 = ::GetTickCount64();
+        probe.Request(win, pt);
+        while (::GetTickCount64() - t0 < 9000 && !gotComplete) {
+            PumpMessages(5);
+            pellic::ElementProbeResult one;
+            if (!probe.TakeResult(one)) {
+                continue;
+            }
+            std::printf("    result at=%llu snap=%d interim=%d early=%d partial=%d source=%u elems=%d calls=%u\n",
+                        static_cast<unsigned long long>(::GetTickCount64() - t0),
+                        one.isSnapshotFrame ? 1 : 0, one.isInterim ? 1 : 0, one.isEarlyAnswer ? 1 : 0,
+                        one.isPartialAnswer ? 1 : 0, one.source, static_cast<int>(one.elements.size()),
+                        one.rectQueryCalls);
+            if (one.isSnapshotFrame || one.isInterim || one.isPrefetch || one.isPrefetchEnd) {
+                continue;
+            }
+            if (one.isEarlyAnswer || one.isPartialAnswer) {
+                if (!gotPrelim) {
+                    preliminary = one;
+                }
+                gotPrelim = true;
+                ++prelimCount;
+                continue;
+            }
+            if (one.source == 0) {
+                continue;  // tray-side Win32 fallback
+            }
+            complete = std::move(one);
+            gotComplete = true;
+        }
+        const ULONGLONG elapsed = ::GetTickCount64() - t0;
+        const auto dumpElems = [](const wchar_t* tag, const pellic::ElementProbeResult& r) {
+            for (size_t i = 0; i < r.elements.size(); ++i) {
+                const RECT& rc = r.elements[i].rect;
+                std::printf("    %ls elem%zu [%ld,%ld,%ld,%ld] kind=%d\n", tag, i, rc.left, rc.top, rc.right,
+                            rc.bottom, static_cast<int>(r.elements[i].kind));
+            }
+        };
+        dumpElems(L"prelim", preliminary);
+        dumpElems(L"complete", complete);
+        std::printf("  prelim scenario: elapsedMs=%llu prelim=%d early=%d partial=%d count=%d "
+                    "prelimElems=%d completeElems=%d prelimCalls=%u completeCalls=%u source=%u\n",
+                    static_cast<unsigned long long>(elapsed), gotPrelim ? 1 : 0,
+                    preliminary.isEarlyAnswer ? 1 : 0, preliminary.isPartialAnswer ? 1 : 0, prelimCount,
+                    static_cast<int>(preliminary.elements.size()),
+                    static_cast<int>(complete.elements.size()), preliminary.rectQueryCalls,
+                    complete.rectQueryCalls, complete.source);
+        probe.Stop();
+        ::DestroyWindow(msgWnd);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_MS", nullptr);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", nullptr);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_NO_PARTIAL_WATCHER", nullptr);
+        ASSERT_TRUE(gotPrelim);
+        ASSERT_TRUE(gotComplete);
+        ASSERT_TRUE(prelimCount == 1);
+        ASSERT_TRUE(preliminary.isEarlyAnswer == expectEarly);
+        ASSERT_TRUE(preliminary.isPartialAnswer == !expectEarly);
+        ASSERT_TRUE(complete.source == 3);  // both scenarios answer from the descent
+        if (expectEarly) {
+            // The early frame fired mid-descent, after the three calls that
+            // reached the third large pane; the complete answer may add the
+            // button level (on a fast machine) or stop at the same prefix
+            // (the query deadline truncates the walk on a slow one) -- the
+            // default rectangle equality below is the invariant either way.
+            ASSERT_TRUE(preliminary.rectQueryCalls <= 3);
+            ASSERT_TRUE(preliminary.rectQueryCalls <= complete.rectQueryCalls);
+        } else {
+            ASSERT_TRUE(preliminary.elements.size() < complete.elements.size());
+        }
+        const RECT prelimDefault = defaultRectOf(win, preliminary);
+        const RECT completeDefault = defaultRectOf(win, complete);
+        ASSERT_TRUE(::EqualRect(&prelimDefault, &completeDefault) != FALSE);
+        (void)cover;
+    };
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Chrome_WidgetWin_Prelim";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+
+    // Early scenario: window -> pane -> pane -> pane -> button, one
+    // containing child per level, 25 ms of injected delay per descent call.
+    {
+        HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"prelim early", WS_POPUP | WS_VISIBLE, 120, 80,
+                                     900, 600, nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(win != nullptr);
+        HWND p1 = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 20, 20, 860, 560, win,
+                                    reinterpret_cast<HMENU>(11), hInst, nullptr);
+        HWND p2 = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 20, 20, 820, 520, p1,
+                                    reinterpret_cast<HMENU>(12), hInst, nullptr);
+        HWND p3 = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 20, 20, 780, 480, p2,
+                                    reinterpret_cast<HMENU>(13), hInst, nullptr);
+        HWND btn = ::CreateWindowExW(0, L"BUTTON", L"In", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 300, 250,
+                                     120, 40, p3, reinterpret_cast<HMENU>(14), hInst, nullptr);
+        ASSERT_TRUE(p1 && p2 && p3 && btn);
+        RECT winRect{}, btnRect{};
+        ::GetWindowRect(win, &winRect);
+        ::GetWindowRect(btn, &btnRect);
+        const POINT pt{(btnRect.left + btnRect.right) / 2, (btnRect.top + btnRect.bottom) / 2};
+        HWND cover = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                       WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                       winRect.right - winRect.left, winRect.bottom - winRect.top, nullptr,
+                                       nullptr, hInst, nullptr);
+        ASSERT_TRUE(cover != nullptr);
+        ::SetWindowPos(cover, HWND_TOPMOST, winRect.left, winRect.top, winRect.right - winRect.left,
+                       winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+        PumpMessages(50);
+        runScenario(win, cover, pt, L"25", L"0", true);
+        ::DestroyWindow(cover);
+        ::DestroyWindow(win);
+        PumpMessages(30);
+    }
+
+    // Partial scenario: window -> large pane -> small panel (below the
+    // minimum size, so the pane stays the default) -> target button among
+    // 8 siblings. The injected 60 ms per child blocks the panel's FindAll
+    // call for ~540 ms; the watcher answers with the published prefix
+    // (pane, then pane+panel) while that call is still in flight. The
+    // complete descent still settles on the button (a control leaf), so
+    // the answer comes from the descent itself.
+    {
+        HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"prelim partial", WS_POPUP | WS_VISIBLE, 120, 80,
+                                     900, 600, nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(win != nullptr);
+        HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 20, 20, 860, 560,
+                                      win, reinterpret_cast<HMENU>(21), hInst, nullptr);
+        HWND panel = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 200, 100,
+                                       pane, reinterpret_cast<HMENU>(22), hInst, nullptr);
+        ASSERT_TRUE(pane && panel);
+        HWND target = ::CreateWindowExW(0, L"BUTTON", L"Target", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30,
+                                        30, 120, 40, panel, reinterpret_cast<HMENU>(100), hInst, nullptr);
+        ASSERT_TRUE(target != nullptr);
+        for (int i = 0; i < 8; ++i) {
+            HWND sib = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                         10 + i * 22, 75, 20, 20, panel,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(200 + i)), hInst,
+                                         nullptr);
+            ASSERT_TRUE(sib != nullptr);
+        }
+        RECT winRect{}, btnRect{};
+        ::GetWindowRect(win, &winRect);
+        ::GetWindowRect(target, &btnRect);
+        const POINT pt{(btnRect.left + btnRect.right) / 2, (btnRect.top + btnRect.bottom) / 2};
+        HWND cover = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                       WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                       winRect.right - winRect.left, winRect.bottom - winRect.top, nullptr,
+                                       nullptr, hInst, nullptr);
+        ASSERT_TRUE(cover != nullptr);
+        ::SetWindowPos(cover, HWND_TOPMOST, winRect.left, winRect.top, winRect.right - winRect.left,
+                       winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+        PumpMessages(50);
+        runScenario(win, cover, pt, L"0", L"60", false);
+        ::DestroyWindow(cover);
+        ::DestroyWindow(win);
+        PumpMessages(30);
+    }
 }
 
 // Reveal preparation: while the overlay is still hidden waiting for the first
@@ -2168,6 +2377,135 @@ void TestRevealPreparedFirstFrame(HINSTANCE hInst) {
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 }
 
+// Preliminary answers (early/partial descent prefixes): the first visible
+// frame is already the region-level highlight, an interim Win32 fallback
+// never overwrites it, and the following complete answer does not move it
+// (early: the default was proven fixed) -- while a partial may still refine
+// it to a narrower region. Deterministic injected results, no helper.
+void TestPreliminaryFirstFrame(HINSTANCE hInst) {
+    std::printf("Running TestPreliminaryFirstFrame...\n");
+    const RECT screenRect{0, 0, 800, 600};
+    const RECT docRect{0, 60, 800, 600};
+    const RECT groupRect{40, 100, 760, 560};
+    const RECT paneRect{100, 140, 700, 520};
+    const RECT buttonRect{250, 250, 400, 400};
+    const auto sameRect = [](const RECT& a, const RECT& b) { return ::EqualRect(&a, &b) != FALSE; };
+
+    // Early: three large levels prove the default; the complete answer adds
+    // the button below it and must not move the visible highlight.
+    {
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = ::CreateWindowExW(0, L"STATIC", L"prelim-early-app", WS_POPUP, 0, 0, 800, 600,
+                                        nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(appWin != nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+        const POINT start{300, 300};
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(start);
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest());
+        ASSERT_TRUE(!::IsWindowVisible(overlay.Handle()));
+
+        pellic::ElementProbeResult early;
+        early.hwnd = appWin;
+        early.point = start;
+        early.isEarlyAnswer = true;
+        early.source = 3;
+        early.elements = {{docRect, pellic::ElementKind::Document},
+                          {groupRect, pellic::ElementKind::Group},
+                          {paneRect, pellic::ElementKind::Pane}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(early));
+        ASSERT_TRUE(overlay.IsRevealedForTest());
+        ASSERT_TRUE(::IsWindowVisible(overlay.Handle()) != FALSE);
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 1);  // early
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), paneRect));
+
+        // The Win32 interim (whole window only) must not overwrite the prefix.
+        pellic::ElementProbeResult interim;
+        interim.hwnd = appWin;
+        interim.point = start;
+        interim.isInterim = true;
+        interim.elements = {{screenRect, pellic::ElementKind::Pane}};
+        ASSERT_TRUE(!overlay.InjectProbeResultForTest(interim));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), paneRect));
+
+        pellic::ElementProbeResult complete;
+        complete.hwnd = appWin;
+        complete.point = start;
+        complete.source = 3;
+        complete.elements = {{docRect, pellic::ElementKind::Document},
+                             {groupRect, pellic::ElementKind::Group},
+                             {paneRect, pellic::ElementKind::Pane},
+                             {buttonRect, pellic::ElementKind::Button}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(complete));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), paneRect));
+        ASSERT_TRUE(!overlay.CompleteChangedHighlightForTest());
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 1);
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+    }
+
+    // Partial: two large levels only; the complete answer refines the
+    // highlight to the deeper large pane (narrower, never wider).
+    {
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = ::CreateWindowExW(0, L"STATIC", L"prelim-partial-app", WS_POPUP, 0, 0, 800, 600,
+                                        nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(appWin != nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+        const POINT start{300, 300};
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(start);
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest());
+
+        pellic::ElementProbeResult partial;
+        partial.hwnd = appWin;
+        partial.point = start;
+        partial.isPartialAnswer = true;
+        partial.source = 3;
+        partial.elements = {{docRect, pellic::ElementKind::Document},
+                            {groupRect, pellic::ElementKind::Group}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(partial));
+        ASSERT_TRUE(overlay.IsRevealedForTest());
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 2);  // partial
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), groupRect));
+
+        pellic::ElementProbeResult interim;
+        interim.hwnd = appWin;
+        interim.point = start;
+        interim.isInterim = true;
+        interim.elements = {{screenRect, pellic::ElementKind::Pane}};
+        ASSERT_TRUE(!overlay.InjectProbeResultForTest(interim));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), groupRect));
+
+        pellic::ElementProbeResult complete;
+        complete.hwnd = appWin;
+        complete.point = start;
+        complete.source = 3;
+        complete.elements = {{docRect, pellic::ElementKind::Document},
+                             {groupRect, pellic::ElementKind::Group},
+                             {paneRect, pellic::ElementKind::Pane},
+                             {buttonRect, pellic::ElementKind::Button}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(complete));
+        ASSERT_TRUE(sameRect(overlay.HoverRect(), paneRect));
+        ASSERT_TRUE(overlay.CompleteChangedHighlightForTest());
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+    }
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
 // Registration delay: with PELLIC_ELEMENT_PROBE_REG_DELAY_MS the helper's focus
 // registration blocks for 6 s (a hung provider). The first real answer for a
 // healthy window must still land well before that (the registration runs off
@@ -2220,6 +2558,9 @@ void TestElementProbeRegistrationDelay(HINSTANCE hInst) {
         pellic::ElementProbeResult one;
         if (!probe.TakeResult(one)) {
             continue;
+        }
+        if (one.isEarlyAnswer || one.isPartialAnswer) {
+            continue;  // preliminary prefix: the complete answer still follows
         }
         if (one.isInterim) {
             gotInterim = true;
@@ -2445,6 +2786,9 @@ void TestElementProbeHungProcess(HINSTANCE hInst) {
                     interimAt = ::GetTickCount64() - t0;
                 }
                 continue;
+            }
+            if (one.isEarlyAnswer || one.isPartialAnswer) {
+                continue;  // preliminary prefix: the complete answer still follows
             }
             out = std::move(one);
             realAt = ::GetTickCount64() - t0;
@@ -5361,6 +5705,8 @@ int main() {
     TestLateSnapshotDoesNotMoveHighlight(hInst);
     TestSlowRectFirstAnswer(hInst, L"Chrome_WidgetWin_1", L"chromium-class");
     TestSlowRectFirstAnswer(hInst, L"Pellic_SlowRectTest", L"plain");
+    TestDescentPreliminaryAnswers(hInst);
+    TestPreliminaryFirstFrame(hInst);
     TestRevealPreparedFirstFrame(hInst);
     TestElementProbeRegistrationDelay(hInst);
     TestElementProbeHungProcess(hInst);
