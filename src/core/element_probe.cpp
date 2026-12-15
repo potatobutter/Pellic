@@ -648,6 +648,20 @@ bool MsaaChainUsable(const std::vector<ElementRect>& rects, const RECT& windowRe
     if (::PtInRect(&leaf.rect, pt) == FALSE || RectArea(leaf.rect) <= 0) {
         return false;
     }
+    // The chain must pass through the target window itself (a level with the
+    // window's rect, within a few px): a desktop-level hit test can otherwise
+    // describe a different overlapping window whose rect contains the point.
+    bool hasWindowLevel = false;
+    for (const ElementRect& level : rects) {
+        const RECT& r = level.rect;
+        hasWindowLevel = hasWindowLevel ||
+                         (std::abs(r.left - windowRect.left) <= 4 && std::abs(r.top - windowRect.top) <= 4 &&
+                          std::abs(r.right - windowRect.right) <= 4 &&
+                          std::abs(r.bottom - windowRect.bottom) <= 4);
+    }
+    if (!hasWindowLevel) {
+        return false;
+    }
     if (IsControlElementKind(leaf.kind)) {
         return true;
     }
