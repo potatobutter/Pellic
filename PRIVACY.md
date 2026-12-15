@@ -16,7 +16,7 @@ Everything stays on your PC, in your own user profile:
 | Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` (next to `Pellic.exe` in portable mode) |
 | Diagnostic log and crash dumps | `%LOCALAPPDATA%\Pellic\logs` (next to `Pellic.exe` in portable mode) |
 
-The diagnostic log records events such as start, exit and errors (with error codes and at most a file name); it never contains what you captured, window titles or your folder names, and is capped at about 2 MB. When Pellic crashes it writes a crash dump (a snapshot of its own memory at that moment, which may include parts of what was on screen) to the same folder and keeps only the latest five. Neither is ever sent: they are there so you can attach them to a bug report yourself if you choose ("ログフォルダを開く" in the tray menu opens the folder).
+The diagnostic log records events such as start, exit and errors (with error codes and at most a file name); it never contains what you captured, window titles or your folder names, and is capped at about 2 MB. When Pellic crashes it writes a crash dump (a snapshot of its own memory at that moment, which may include parts of what was on screen) to the same folder and keeps only the latest five. Neither is ever sent: they are there so you can attach them to a bug report yourself if you choose ("Open logs folder" in the tray menu opens the folder).
 
 Captures are also copied to the Windows clipboard so you can paste them. Deleting these folders removes everything Pellic has stored; uninstalling Pellic never deletes your captures.
 
