@@ -130,6 +130,7 @@ private:
     CaptureKind pendingKind_ = CaptureKind::RegionScreenshot;
     CaptureKind overlayKind_ = CaptureKind::RegionScreenshot;
     RECT pendingTargetRect_{};          // active-display rect chosen when the shortcut was pressed
+    ULONGLONG pendingHotkeyTickMs_ = 0;  // hotkey tick of the pending capture (timing log anchor)
     HotkeySet hotkeys_ = HotkeySet::Defaults();
     HWND keyCaptureHwnd_ = nullptr;     // settings window while it records a new shortcut
 

@@ -68,6 +68,21 @@ public:
     StickySizeTarget StickySnapTarget() const noexcept { return stickyTarget_; }
 
     void Cancel();
+    // Spawns the element-probe helper now (before the screen grab in
+    // ExecuteCaptureSnapshot) so process start + COM/UI Automation init
+    // overlap the grab and the buffer build. No-op unless both snap levels
+    // are on (SetSnapEnabled/SetSnapRegionsEnabled first). The helper is
+    // always torn down by StopProbePrewarm(), by a failed Start, or by
+    // CleanupResources when the capture ends.
+    void PrewarmProbe();
+    void StopProbePrewarm() { probe_.Stop(); }
+    // Timing anchor for the per-capture timing log line: the hotkey tick and
+    // the tick right after the screen grab (GetTickCount64 values, 0 = unset).
+    // Set by the app before Start(); production only.
+    void SetCaptureStartTicks(ULONGLONG hotkeyTickMs, ULONGLONG grabbedTickMs) noexcept {
+        hotkeyTickMs_ = hotkeyTickMs;
+        grabbedTickMs_ = grabbedTickMs;
+    }
     bool IsActive() const noexcept;
     HWND Handle() const noexcept;
     // Visible highlight rectangle a click would capture right now (virtual-screen pixels);
@@ -88,6 +103,12 @@ public:
     // True once the element-probe worker session exists (tests prove the off and
     // window-only levels never start one).
     bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
+    // True once the size pill has been rendered (Start warms it while hidden,
+    // so the reveal does not pay the first GDI+ font load; tests assert the
+    // preparation happened before any answer arrived).
+    bool PillWarmedForTest() const noexcept { return !pillCache_.Empty(); }
+    // True once the first visible paint completed (tests bound the reveal).
+    bool FirstPaintDoneForTest() const noexcept { return firstPaintTickMs_ != 0; }
     // Prefetch cache state (tests prove a window change resolves instantly from a
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
@@ -152,6 +173,9 @@ private:
     // Shown at the end of Start (revealed without a wait) or by RevealOverlay.
     void ShowOverlayWindow(RevealReason reason);
     void LogOverlayEnd(const wchar_t* why, const std::wstring& detail) const;
+    // One INFO timing line per capture at the first visible paint (see
+    // LogCaptureTiming in the .cpp); no-op until that paint happened.
+    void LogCaptureTiming();
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -335,6 +359,25 @@ private:
     bool prefetchRequested_ = false;
     HoverStats stats_;
     ULONGLONG lastRequestAtMs_ = 0;  // when the last probe request was issued (round-trip stat)
+    // Per-capture timing log state (one INFO line at the first visible paint):
+    // anchor ticks from the app, buffer preparation time, reveal stage ticks,
+    // and the first real answer's source/rectangle statistics.
+    ULONGLONG hotkeyTickMs_ = 0;
+    ULONGLONG grabbedTickMs_ = 0;
+    ULONGLONG bufferPrepMs_ = 0;
+    ULONGLONG revealCalledTickMs_ = 0;
+    ULONGLONG setPosTickMs_ = 0;
+    ULONGLONG activatedTickMs_ = 0;
+    ULONGLONG firstPaintTickMs_ = 0;
+    bool timingLogged_ = false;
+    uint64_t firstAnswerSpawnedTickMs_ = 0;
+    uint64_t firstAnswerReadyTickMs_ = 0;
+    uint64_t firstAnswerSentTickMs_ = 0;
+    uint64_t firstAnswerReceivedTickMs_ = 0;
+    uint32_t firstAnswerSource_ = 0;
+    uint32_t firstAnswerLevels_ = 0;
+    uint32_t firstAnswerRectCalls_ = 0;
+    uint32_t firstAnswerRectMs_ = 0;
 
     bool active_ = false;
     bool finishing_ = false;

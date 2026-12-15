@@ -730,6 +730,12 @@ CaptureOverlay::~CaptureOverlay() {
     }
 }
 
+void CaptureOverlay::PrewarmProbe() {
+    if (snapEnabled_ && snapRegions_) {
+        probe_.Prewarm();
+    }
+}
+
 bool CaptureOverlay::Start(
     HINSTANCE hInst,
     HWND notifyHwnd,
@@ -799,6 +805,22 @@ bool CaptureOverlay::Start(
     loggedSelfDeactivation_ = false;
     hoverHwnd_ = nullptr;
     loggedKeptInner_ = false;
+    // Timing-log state for this capture (the hotkey/grabbed anchor ticks are
+    // set by the app before Start and deliberately survive this reset).
+    bufferPrepMs_ = 0;
+    revealCalledTickMs_ = 0;
+    setPosTickMs_ = 0;
+    activatedTickMs_ = 0;
+    firstPaintTickMs_ = 0;
+    timingLogged_ = false;
+    firstAnswerSpawnedTickMs_ = 0;
+    firstAnswerReadyTickMs_ = 0;
+    firstAnswerSentTickMs_ = 0;
+    firstAnswerReceivedTickMs_ = 0;
+    firstAnswerSource_ = 0;
+    firstAnswerLevels_ = 0;
+    firstAnswerRectCalls_ = 0;
+    firstAnswerRectMs_ = 0;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -882,6 +904,7 @@ bool CaptureOverlay::Start(
         ArmRevealTimers();
     }
 
+    const ULONGLONG bufferStartTick = NowMs();
     frozenCopy_ = frozenScreen.Clone();
     dimmedBg_ = CreateDimmedBuffer(frozenCopy_);
     backBuffer_ = ImageBuffer::Create(vw, vh);
@@ -921,6 +944,17 @@ bool CaptureOverlay::Start(
 
     // Initialize backBuffer_ once from dimmedBg_ (single contiguous memcpy when widths match).
     CopyBufferRect(dimmedBg_, backBuffer_, RECT{0, 0, vw, vh});
+
+    // Prepare everything the first frame needs while still hidden: rendering
+    // the size pill now pays the first GDI+ font load/measure here (overlapped
+    // with the helper's answer) instead of inside the reveal, so an arriving
+    // answer only has to compose the highlight, show, and paint. The cached
+    // pill is for the current logical size; the element-level pill reuses the
+    // warmed font path when it is composed at reveal time.
+    if (snapEnabled_ && RectWidth(hoverRect_) > 0 && RectHeight(hoverRect_) > 0) {
+        EnsurePillCache(RectWidth(hoverRect_), RectHeight(hoverRect_), GetWindowDpiScale(hwnd_));
+    }
+    bufferPrepMs_ = NowMs() - bufferStartTick;
 
     if (revealed_) {
         ShowOverlayWindow(RevealReason::Immediate);
@@ -1300,6 +1334,10 @@ void CaptureOverlay::OnPaint() {
             SRCCOPY);
     }
 
+    if (revealed_ && firstPaintTickMs_ == 0 && paintR > paintX && paintB > paintY) {
+        firstPaintTickMs_ = NowMs();
+        LogCaptureTiming();
+    }
     ::EndPaint(hwnd_, &ps);
 }
 
@@ -1369,6 +1407,10 @@ void CaptureOverlay::ComposeAndPresent() {
         }
     }
     ::ReleaseDC(hwnd_, wndDc);
+    if (revealed_ && firstPaintTickMs_ == 0) {
+        firstPaintTickMs_ = NowMs();
+        LogCaptureTiming();
+    }
 }
 
 bool CaptureOverlay::EnsurePillCache(int selW, int selH, float dpiScale) {
@@ -1891,6 +1933,22 @@ void CaptureOverlay::CleanupResources() noexcept {
     windows_.clear();
     windows_.shrink_to_fit();
     probe_.Stop();
+    hotkeyTickMs_ = 0;
+    grabbedTickMs_ = 0;
+    bufferPrepMs_ = 0;
+    revealCalledTickMs_ = 0;
+    setPosTickMs_ = 0;
+    activatedTickMs_ = 0;
+    firstPaintTickMs_ = 0;
+    timingLogged_ = false;
+    firstAnswerSpawnedTickMs_ = 0;
+    firstAnswerReadyTickMs_ = 0;
+    firstAnswerSentTickMs_ = 0;
+    firstAnswerReceivedTickMs_ = 0;
+    firstAnswerSource_ = 0;
+    firstAnswerLevels_ = 0;
+    firstAnswerRectCalls_ = 0;
+    firstAnswerRectMs_ = 0;
     chain_.clear();
     chain_.shrink_to_fit();
     chainHasDisplay_ = false;
@@ -2406,6 +2464,16 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     if (!res.isInterim) {
         firstProbeAnswerApplied_ = true;
     }
+    if (firstAnswer) {
+        firstAnswerSpawnedTickMs_ = res.helperSpawnedTickMs;
+        firstAnswerReadyTickMs_ = res.helperReadyTickMs;
+        firstAnswerSentTickMs_ = res.answerSentTickMs;
+        firstAnswerReceivedTickMs_ = res.answerReceivedTickMs;
+        firstAnswerSource_ = res.source;
+        firstAnswerLevels_ = static_cast<uint32_t>(res.elements.size());
+        firstAnswerRectCalls_ = res.rectQueryCalls;
+        firstAnswerRectMs_ = res.rectQueryMs;
+    }
     chainFromInterim_ = res.isInterim;
     ClearHighlightHold();
     RefreshHoverFromChain();
@@ -2441,6 +2509,9 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
     const ULONGLONG shownAt = NowMs();
     const ULONGLONG sinceStartMs = shownAt - startedAtMs_;
     shownAtMs_ = shownAt;
+    if (revealCalledTickMs_ == 0) {
+        revealCalledTickMs_ = shownAt;  // immediate show (no deferred reveal)
+    }
     if (beforeActivateHookForTest_) {
         auto hook = std::move(beforeActivateHookForTest_);
         beforeActivateHookForTest_ = nullptr;
@@ -2457,6 +2528,7 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         RectWidth(virtualRect_),
         RectHeight(virtualRect_),
         SWP_SHOWWINDOW);
+    setPosTickMs_ = NowMs();
     if (!active_ || !hwnd_) {
         return;  // finished during the show: nothing was shown to the user
     }
@@ -2465,6 +2537,7 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         return;
     }
     TryActivateOverlayWindow(hwnd_);
+    activatedTickMs_ = NowMs();
     if (!active_ || !hwnd_) {
         return;
     }
@@ -2481,6 +2554,59 @@ void CaptureOverlay::ShowOverlayWindow(RevealReason reason) {
         L"overlay",
         std::wstring(L"shown: ") + how + L", " + std::to_wstring(sinceStartMs) +
             L" ms after start, foreground=" + (::GetForegroundWindow() == hwnd_ ? L"overlay" : L"other"));
+}
+
+void CaptureOverlay::LogCaptureTiming() {
+    if (timingLogged_) {
+        return;
+    }
+    timingLogged_ = true;
+    if (!deferredReveal_ && !firstProbeAnswerApplied_) {
+        return;  // no probe wait happened (desktop/taskbar/regions off)
+    }
+    // All times relative to the hotkey tick (the app's anchor), falling back
+    // to this capture's Start tick. 0 means the stage never happened (for
+    // example a cap reveal before any answer). No window titles or contents.
+    const ULONGLONG anchor = hotkeyTickMs_ != 0 ? hotkeyTickMs_ : startedAtMs_;
+    const auto rel = [anchor](ULONGLONG tick) -> ULONGLONG {
+        return (tick == 0 || anchor == 0 || tick < anchor) ? 0 : tick - anchor;
+    };
+    const auto rel64 = [anchor](uint64_t tick) -> ULONGLONG {
+        return (tick == 0 || anchor == 0 || tick < anchor) ? 0 : static_cast<ULONGLONG>(tick - anchor);
+    };
+    const wchar_t* sourceName = L"none";
+    switch (firstAnswerSource_) {
+        case 1: sourceName = L"MSAA"; break;
+        case 2: sourceName = L"UIA walk"; break;
+        case 3: sourceName = L"UIA descent"; break;
+        case 4: sourceName = L"point"; break;
+        default: break;
+    }
+    // The first visible frame was at element level when the shown highlight
+    // is an inner level of the chain, not the window level itself.
+    bool firstFrameElement = false;
+    if (!chain_.empty() && RectWidth(hoverRect_) > 0) {
+        const int winIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+        firstFrameElement =
+            ::EqualRect(&hoverRect_, &chain_[static_cast<size_t>(winIdx)].rect) == FALSE;
+    }
+    LogInfo(
+        L"overlay",
+        L"capture timing: grabbed=" + std::to_wstring(rel(grabbedTickMs_)) +
+            L" helperSpawned=" + std::to_wstring(rel64(firstAnswerSpawnedTickMs_)) +
+            L" helperReady=" + std::to_wstring(rel64(firstAnswerReadyTickMs_)) +
+            L" answerSent=" + std::to_wstring(rel64(firstAnswerSentTickMs_)) +
+            L" answerReceived=" + std::to_wstring(rel64(firstAnswerReceivedTickMs_)) +
+            L" reveal=" + std::to_wstring(rel(revealCalledTickMs_)) +
+            L" setpos=" + std::to_wstring(rel(setPosTickMs_)) +
+            L" activated=" + std::to_wstring(rel(activatedTickMs_)) +
+            L" firstPaint=" + std::to_wstring(rel(firstPaintTickMs_)) +
+            L" bufferPrep=" + std::to_wstring(bufferPrepMs_) +
+            L" source=" + sourceName +
+            L" levels=" + std::to_wstring(firstAnswerLevels_) +
+            L" rectCalls=" + std::to_wstring(firstAnswerRectCalls_) +
+            L" rectMs=" + std::to_wstring(firstAnswerRectMs_) +
+            L" firstFrameElement=" + (firstFrameElement ? L"yes" : L"no"));
 }
 
 void CaptureOverlay::LogHoverSummary() const {
@@ -2562,6 +2688,7 @@ void CaptureOverlay::RevealOverlay(RevealReason reason) {
     if (revealed_ || !hwnd_) {
         return;
     }
+    revealCalledTickMs_ = NowMs();
     awaitingReveal_ = false;
     revealed_ = true;
     DisarmRevealTimers();
@@ -2573,6 +2700,15 @@ void CaptureOverlay::RevealOverlay(RevealReason reason) {
     prevPillLocal_ = {};
     prevLoupeLocal_ = {};
     dirtyPending_ = true;
+    // Compose the first frame while the window is still hidden, before any
+    // show call: the SetWindowPos(SWP_SHOWWINDOW) paint that follows then
+    // BitBlts the finished frame (resolved highlight included) instead of a
+    // blank dimmed buffer, and its compose step early-outs unchanged. No
+    // undimmed/window-level flash can precede the element highlight.
+    if (!backBuffer_.Empty()) {
+        std::vector<RECT> preDirty;
+        ComposeBackBuffer(preDirty);
+    }
     ShowOverlayWindow(reason);
 }
 

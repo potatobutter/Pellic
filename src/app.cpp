@@ -863,6 +863,7 @@ void PellicApp::StartCapture(CaptureKind kind) {
     ::KillTimer(hwnd_, kTimerIdleTrimFollowup);
 
     pendingKind_ = kind;
+    pendingHotkeyTickMs_ = ::GetTickCount64();
     if (kind == CaptureKind::ActiveDisplay) {
         // Decided now, while the foreground window is still the one the user was working in.
         pendingTargetRect_ = ComputeActiveMonitorRect();
@@ -930,19 +931,27 @@ void PellicApp::ExecuteCaptureSnapshot() {
         return;
     }
 
+    // Settings changes (the small-elements toggle) apply from the next capture.
+    ApplySnapSettingsToOverlay();
+    // Spawn the element-probe helper before the screen grab, so its process
+    // start and COM/UI Automation init overlap the grab and the overlay's
+    // buffer build instead of following them. Torn down below when the grab
+    // fails, and by the overlay cleanup on every other exit path.
+    captureOverlay_.PrewarmProbe();
+
     RECT virtualRect{};
     frozenScreen_ = ImageBuffer::CaptureVirtualScreen(virtualRect);
     if (frozenScreen_.Empty()) {
+        captureOverlay_.StopProbePrewarm();
         LogError(L"capture", L"screen grab failed (selection)");
         MaybeTrimIdleMemory();
         return;
     }
+    captureOverlay_.SetCaptureStartTicks(pendingHotkeyTickMs_, ::GetTickCount64());
     frozenVirtualRect_ = virtualRect;
     frozenMonitorRects_ = EnumerateMonitorRects();
 
     std::vector<WindowSnapRect> windows = CaptureVisibleWindowRects(hwnd_);
-    // Settings changes (the small-elements toggle) apply from the next capture.
-    ApplySnapSettingsToOverlay();
     const bool started = captureOverlay_.Start(
         hInst_,
         hwnd_,
