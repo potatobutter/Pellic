@@ -1453,7 +1453,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 6, UiText(UiTextId::SettingsSnapRegions), static_cast<float>(toggleRc.left), 18, disabled);
+                    g, memDC.get(), 7, UiText(UiTextId::SettingsSnapRegions), static_cast<float>(toggleRc.left), 18, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1473,7 +1473,7 @@ struct SettingsWindow::Impl {
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 7, UiText(UiTextId::SettingsSnapSmallElements), static_cast<float>(toggleRc.left), 36, disabled);
+                    g, memDC.get(), 8, UiText(UiTextId::SettingsSnapSmallElements), static_cast<float>(toggleRc.left), 36, disabled);
 
                 DrawToggleSwitch(
                     g,
