@@ -21,6 +21,7 @@
 #include "core/element_probe.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
+#include "core/log.h"
 #include "core/settings.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
@@ -1675,6 +1676,286 @@ void TestElementProbeRegistrationDelay(HINSTANCE hInst) {
     std::printf("  reg-delay stop elapsedMs=%llu\n",
                 static_cast<unsigned long long>(::GetTickCount64() - stopT0));
     ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_REG_DELAY_MS", nullptr);
+    ::DestroyWindow(msgWnd);
+    ::DestroyWindow(win);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+// Hung-window child mode (this same test binary, --pellic-hung-window-child):
+// creates 12 visible top-level windows placed beyond the virtual screen (so
+// they never cover or disturb the desktop; invisible windows do not engage a
+// UIA provider), publishes their HWNDs to a file, signals readiness, then
+// stops pumping messages entirely (waits on an exit event in slices, max
+// ~40 s as a safety net). It stands in for a hung background app; it must
+// never be a window hung inside the test process itself.
+bool TryRunHungWindowChild() {
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    if (!argv) {
+        return false;
+    }
+    std::wstring readyEvent, exitEvent, hwndPath;
+    bool ours = false;
+    for (int i = 1; i + 3 < argc; ++i) {
+        if (std::wstring(argv[i]) == L"--pellic-hung-window-child") {
+            ours = true;
+            readyEvent = argv[i + 1];
+            exitEvent = argv[i + 2];
+            hwndPath = argv[i + 3];
+            break;
+        }
+    }
+    ::LocalFree(argv);
+    if (!ours) {
+        return false;
+    }
+    const HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"PellicHungChildWindow";
+    ::RegisterClassW(&wc);
+    std::vector<HWND> wins;
+    const int baseX = ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN) + 100;
+    const int baseY = ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN) + 100;
+    for (int k = 0; k < 12; ++k) {
+        HWND w = ::CreateWindowExW(0, wc.lpszClassName, L"hung", WS_POPUP | WS_VISIBLE, baseX + k * 210, baseY,
+                                   200, 200, nullptr, nullptr, hInst, nullptr);
+        if (w) {
+            wins.push_back(w);
+        }
+    }
+    {
+        std::ofstream out(hwndPath, std::ios::binary);
+        out << ::GetCurrentProcessId() << "\n";
+        for (HWND w : wins) {
+            out << reinterpret_cast<uintptr_t>(w) << "\n";
+        }
+    }
+    HANDLE hReady = ::OpenEventW(EVENT_MODIFY_STATE, FALSE, readyEvent.c_str());
+    if (hReady) {
+        ::SetEvent(hReady);
+        ::CloseHandle(hReady);
+    }
+    HANDLE hExit = ::OpenEventW(SYNCHRONIZE, FALSE, exitEvent.c_str());
+    const ULONGLONG deadline = ::GetTickCount64() + 40000;
+    while (::GetTickCount64() < deadline) {
+        if (hExit && ::WaitForSingleObject(hExit, 100) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
+    if (hExit) {
+        ::CloseHandle(hExit);
+    }
+    return true;
+}
+
+bool OnlyHungProbeRequested() {
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    bool only = false;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (std::wstring(argv[i]) == L"--only-element-hung-probe") {
+                only = true;
+            }
+        }
+        ::LocalFree(argv);
+    }
+    return only;
+}
+
+// Hung desktop regression: a child process owning 12 windows stops
+// pumping. With the legacy CUIAutomation coclass the helper's QI for
+// IUIAutomation6 fails (E_NOINTERFACE), so the 150/300 ms UIA timeouts never
+// apply: focus registration blocks on the hung provider and element answers
+// stall. With CUIAutomation8 the timeouts apply and everything stays fast:
+// a real (non-interim) answer for a healthy window lands under 1 s,
+// registration completes, and a query aimed at a hung window returns fast.
+void TestElementProbeHungProcess(HINSTANCE hInst) {
+    std::printf("Running TestElementProbeHungProcess...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("element probe hung process");
+        return;
+    }
+    const std::wstring suffix =
+        std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(::GetTickCount64());
+    const std::wstring readyName = L"Local\\PellicHungReady-" + suffix;
+    const std::wstring exitName = L"Local\\PellicHungExit-" + suffix;
+    HANDLE hReady = ::CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
+    HANDLE hExit = ::CreateEventW(nullptr, TRUE, FALSE, exitName.c_str());
+    ASSERT_TRUE(hReady != nullptr && hExit != nullptr);
+    const std::filesystem::path tmpDir = GetExeDir() / L"ui_test_tmp";
+    std::filesystem::create_directories(tmpDir);
+    const std::filesystem::path hwndFile = tmpDir / (L"hung_child_" + suffix + L".txt");
+
+    wchar_t exePath[MAX_PATH * 4]{};
+    ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    std::wstring cmdline = L"\"" + std::wstring(exePath) + L"\" --pellic-hung-window-child \"" + readyName +
+                           L"\" \"" + exitName + L"\" \"" + hwndFile.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL spawned = ::CreateProcessW(exePath, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                                          &si, &pi);
+    ASSERT_TRUE(spawned != FALSE);
+    const DWORD childPid = spawned ? pi.dwProcessId : 0;
+    std::printf("  hung child pid=%lu file=%ls\n", childPid, hwndFile.c_str());
+    std::vector<HWND> hungWins;
+    if (spawned) {
+        ASSERT_TRUE(::WaitForSingleObject(hReady, 10000) == WAIT_OBJECT_0);
+        std::ifstream in(hwndFile, std::ios::binary);
+        std::string line;
+        bool first = true;
+        while (std::getline(in, line)) {
+            const unsigned long long v = std::stoull(line);
+            if (first) {
+                first = false;
+                ASSERT_TRUE(v == childPid);
+                continue;
+            }
+            if (v != 0) {
+                hungWins.push_back(reinterpret_cast<HWND>(static_cast<uintptr_t>(v)));
+            }
+        }
+    }
+    ASSERT_TRUE(hungWins.size() == 12);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_HungProbeTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"hung probe", WS_POPUP | WS_VISIBLE, 120, 80, 900, 600,
+                                 nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr);
+    HWND pane = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 100, 100, 600,
+                                  360, win, reinterpret_cast<HMENU>(2), hInst, nullptr);
+    ASSERT_TRUE(pane != nullptr);
+    HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10, nullptr,
+                                    nullptr, hInst, nullptr);
+    ASSERT_TRUE(msgWnd != nullptr);
+    PumpMessages(50);
+    RECT paneRect{};
+    ::GetWindowRect(pane, &paneRect);
+    const POINT pt{(paneRect.left + paneRect.right) / 2, (paneRect.top + paneRect.bottom) / 2};
+
+    const std::filesystem::path logDir = tmpDir / (L"hung_logs_" + suffix);
+    pellic::SetLogDirOverrideForTest(logDir.wstring());
+    const auto readLogTail = [&]() {
+        std::ifstream in(logDir / L"pellic.log", std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    pellic::ElementProbe probe;
+    ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+    // Waits for the first non-interim real answer; records interim/real times.
+    auto waitForReal = [&](ULONGLONG t0, DWORD budgetMs, pellic::ElementProbeResult& out, ULONGLONG& realAt,
+                           ULONGLONG& interimAt) {
+        realAt = 0;
+        interimAt = 0;
+        while (::GetTickCount64() - t0 < budgetMs) {
+            PumpMessages(5);
+            pellic::ElementProbeResult one;
+            if (!probe.TakeResult(one)) {
+                continue;
+            }
+            if (one.isPrefetch || one.isPrefetchEnd) {
+                continue;
+            }
+            if (one.isInterim) {
+                if (interimAt == 0) {
+                    interimAt = ::GetTickCount64() - t0;
+                }
+                continue;
+            }
+            out = std::move(one);
+            realAt = ::GetTickCount64() - t0;
+            return true;
+        }
+        return false;
+    };
+
+    const ULONGLONG t0 = ::GetTickCount64();
+    probe.Request(win, pt);
+    pellic::ElementProbeResult res;
+    ULONGLONG realAt = 0, interimAt = 0;
+    const bool gotHealthy = waitForReal(t0, 8000, res, realAt, interimAt);
+    std::printf("  hung-probe healthy interimMs=%llu realMs=%llu got=%d elems=%d\n",
+                static_cast<unsigned long long>(interimAt), static_cast<unsigned long long>(realAt),
+                gotHealthy ? 1 : 0, static_cast<int>(res.elements.size()));
+    ASSERT_TRUE(gotHealthy);
+    ASSERT_TRUE(realAt < 1000);
+    ASSERT_TRUE(!res.elements.empty() && NearRect(res.elements.back().rect, paneRect));
+
+    // Drain round trips: let the worker demultiplex the registration-done
+    // progress frame (logged as INFO only when it took over 500 ms) so the
+    // Stop() check below proves registration actually completed.
+    for (int round = 0; round < 40 && ::GetTickCount64() - t0 < 3500; ++round) {
+        if (readLogTail().find("focus registration took") != std::string::npos) {
+            break;
+        }
+        const ULONGLONG rt0 = ::GetTickCount64();
+        probe.Request(win, pt);
+        pellic::ElementProbeResult drain;
+        ULONGLONG drainReal = 0, drainInterim = 0;
+        waitForReal(rt0, 2000, drain, drainReal, drainInterim);
+        ::Sleep(10);
+    }
+
+    // A query aimed directly at a hung window must come back fast too
+    // (the connection timeout fails ElementFromHandle instead of blocking).
+    if (!hungWins.empty()) {
+        RECT hungRect{};
+        ::GetWindowRect(hungWins[0], &hungRect);
+        const POINT hungPt{(hungRect.left + hungRect.right) / 2, (hungRect.top + hungRect.bottom) / 2};
+        const ULONGLONG ht0 = ::GetTickCount64();
+        probe.Request(hungWins[0], hungPt);
+        pellic::ElementProbeResult hungRes;
+        ULONGLONG hungReal = 0, hungInterim = 0;
+        const bool gotHung = waitForReal(ht0, 5000, hungRes, hungReal, hungInterim);
+        std::printf("  hung-probe hung-target interimMs=%llu realMs=%llu got=%d elems=%d\n",
+                    static_cast<unsigned long long>(hungInterim), static_cast<unsigned long long>(hungReal),
+                    gotHung ? 1 : 0, static_cast<int>(hungRes.elements.size()));
+        ASSERT_TRUE(gotHung);
+        ASSERT_TRUE(hungReal < 1500);
+        ASSERT_TRUE(hungRes.hwnd == hungWins[0]);
+    }
+
+    probe.Stop();
+    const std::string logText = readLogTail();
+    const bool regUnfinished = logText.find("focus registration had not finished") != std::string::npos;
+    std::printf("  hung-probe registration-unfinished-logged=%d logDir=%ls\n", regUnfinished ? 1 : 0,
+                logDir.c_str());
+    ASSERT_TRUE(!regUnfinished);
+    pellic::SetLogDirOverrideForTest(L"");
+
+    // Stop the child by its recorded PID handle, then confirm it is gone.
+    if (spawned) {
+        ::SetEvent(hExit);
+        DWORD exitCode = STILL_ACTIVE;
+        if (::WaitForSingleObject(pi.hProcess, 3000) != WAIT_OBJECT_0) {
+            ::TerminateProcess(pi.hProcess, 0);
+            ::WaitForSingleObject(pi.hProcess, 2000);
+        }
+        ::GetExitCodeProcess(pi.hProcess, &exitCode);
+        std::printf("  hung child pid=%lu exitCode=%lu stillActive=%d\n", childPid, exitCode,
+                    exitCode == STILL_ACTIVE ? 1 : 0);
+        ASSERT_TRUE(exitCode != STILL_ACTIVE);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+    }
+    if (hExit) {
+        ::CloseHandle(hExit);
+    }
+    if (hReady) {
+        ::CloseHandle(hReady);
+    }
     ::DestroyWindow(msgWnd);
     ::DestroyWindow(win);
     ::UnregisterClassW(wc.lpszClassName, hInst);
@@ -4385,6 +4666,9 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
 }  // namespace
 
 int main() {
+    if (TryRunHungWindowChild()) {
+        return 0;
+    }
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT oleHr = ::OleInitialize(nullptr);
 
@@ -4400,6 +4684,12 @@ int main() {
     // Element snapping starts `Pellic.exe --element-probe`; never let it start this test binary.
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 
+    if (OnlyHungProbeRequested()) {
+        TestElementProbeHungProcess(hInst);
+        std::printf("\nUI E2E summary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
+        return g_failedChecks == 0 ? 0 : 1;
+    }
+
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestOverlayActivationGrace(hInst);
     TestHoverStaysOnContentArea(hInst);
@@ -4407,6 +4697,7 @@ int main() {
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
     TestElementProbeRegistrationDelay(hInst);
+    TestElementProbeHungProcess(hInst);
     TestElementPrefetchE2E(hInst);
     // Both interface languages are rendered, so the screenshots and the checks never depend on
     // the display language of the machine running the tests. The images are seeded per pass
