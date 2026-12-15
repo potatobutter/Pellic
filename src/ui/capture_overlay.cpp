@@ -2411,13 +2411,11 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         (res.point.x != lastRequestPt_.x || res.point.y != lastRequestPt_.y)) {
         return false;
     }
-    // An early/partial descent prefix is already showing (or about to): the
-    // coarse Win32 interim fallback must never overwrite it. The complete
-    // answer for the same request still follows and refines it.
+    // An early/partial descent prefix may already be showing: a wider
+    // interim fallback is refused by the widen block below (the prefix
+    // chain is not interim-exempt), while a finer interim chain may still
+    // apply and add its levels. The complete answer follows either way.
     const bool preliminary = res.isEarlyAnswer || res.isPartialAnswer;
-    if (res.isInterim && preliminaryApplied_) {
-        return false;
-    }
     if (!res.isInterim && !preliminary && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
         res.point.y == lastRequestPt_.y && stats_.roundTripMs.size() < 4096) {
         stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
@@ -2529,8 +2527,8 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
         firstAnswerSlowestDepth_ = res.slowestRectDepth;
         firstAnswerRejectedMs_ = res.rejectedMs;
     }
-    chainFromInterim_ = res.isInterim || preliminary;
-    preliminaryApplied_ = preliminary || (res.isInterim && preliminaryApplied_);
+    chainFromInterim_ = res.isInterim;
+    preliminaryApplied_ = preliminary ? true : (complete ? false : preliminaryApplied_);
     ClearHighlightHold();
     RefreshHoverFromChain();
     // Record what the first visible frame will be (the reveal below).

@@ -742,6 +742,23 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     // right after SendMessage with no pumping in between; the probe answer for the new
     // point is still queued unapplied at those moments.
     ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(onSmallPane.x - virtualRect.left, onSmallPane.y - virtualRect.top));
+    if (!NearRect(overlay.HoverRect(), smallPaneRect)) {
+        std::fprintf(stderr, "  snap545 diag: hover=%ld,%ld chain=%d snapEntries=%d\n",
+                     overlay.HoverRect().left, overlay.HoverRect().top,
+                     static_cast<int>(overlay.ChainForTest().size()),
+                     static_cast<int>(overlay.SnapshotForTest().entries.size()));
+        for (size_t i = 0; i < overlay.ChainForTest().size(); ++i) {
+            const RECT& rc = overlay.ChainForTest()[i].rect;
+            std::fprintf(stderr, "    chain%zu [%ld,%ld,%ld,%ld] kind=%d\n", i, rc.left, rc.top, rc.right,
+                         rc.bottom, static_cast<int>(overlay.ChainForTest()[i].kind));
+        }
+        for (size_t i = 0; i < overlay.SnapshotForTest().entries.size(); ++i) {
+            const auto& e = overlay.SnapshotForTest().entries[i];
+            std::fprintf(stderr, "    snap%zu [%ld,%ld,%ld,%ld] kind=%d parent=%d\n", i, e.rect.left,
+                         e.rect.top, e.rect.right, e.rect.bottom, static_cast<int>(e.kind), e.parent);
+        }
+        std::fflush(stderr);
+    }
     ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
     PumpMessages(300);  // let the confirming probe answer settle
     moveTo(onSmallPane);

@@ -3714,22 +3714,19 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                                       (session.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout);
                 const auto interimAt = requestStart + kInterimFallbackDelay;
                 bool interimDelivered = false;
-                // A preliminary (early/partial) frame already carries a
-                // region-level prefix for this request: the Win32 interim
-                // fallback must not overwrite it with a coarser chain.
-                bool preliminaryDelivered = false;
+                // A preliminary (early/partial) frame may already have been
+                // delivered for this request; the Win32 interim fallback
+                // still follows at the interim point -- the overlay
+                // widen-blocks it when it is coarser than the prefix and
+                // applies it when it is finer.
                 while (!st->stop.load() && std::chrono::steady_clock::now() < deadline) {
                     // Slice the wait at the interim point so the Win32 fallback
                     // can be delivered on time without closing the helper.
-                    const auto sliceDeadline =
-                        (!interimDelivered && !preliminaryDelivered && interimAt < deadline)
-                            ? interimAt
-                            : deadline;
+                    const auto sliceDeadline = (!interimDelivered && interimAt < deadline) ? interimAt : deadline;
                     HelperFrame frame;
                     const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
                     if (status != FrameReadStatus::Frame) {
                         if (status == FrameReadStatus::Timeout && !interimDelivered &&
-                            !preliminaryDelivered &&
                             std::chrono::steady_clock::now() >= interimAt && !st->stop.load()) {
                             // No real answer yet ~400 ms after the request:
                             // deliver the Win32 fallback as an interim result
@@ -3763,7 +3760,6 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                         // Early/partial prefix for this very request: deliver
                         // it and keep waiting for the complete answer.
                         deliverPreliminaryFrame(frame, req.pt);
-                        preliminaryDelivered = true;
                         continue;
                     }
                     if (frame.tag == kWireReplySnapshot) {

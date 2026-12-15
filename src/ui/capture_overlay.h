@@ -347,10 +347,11 @@ private:
     // widen-blocked against it. Cleared when a real answer applies or the
     // chain is reset.
     bool chainFromInterim_ = false;
-    // An early/partial descent prefix is the chain in hand: the Win32 interim
-    // fallback must not overwrite it with a coarser chain, and it is exempt
-    // from the widen block exactly like an interim chain. Cleared when a
-    // complete answer applies or the chain is reset.
+    // An early/partial descent prefix is the chain in hand. Unlike an
+    // interim chain it is not exempt from the widen block, so a wider
+    // interim fallback (or a wider complete answer) is refused while a
+    // finer interim may still apply. Cleared when a complete answer
+    // applies or the chain is reset.
     bool preliminaryApplied_ = false;
     // First-frame record for the timing log: which kind of answer revealed
     // the overlay ("early"/"partial"/"complete"/"interim"/"cap"/...), when
