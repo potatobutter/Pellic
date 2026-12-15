@@ -1553,7 +1553,16 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
         }
         if (regDone->load() && std::chrono::steady_clock::now() < deadline) {
             result.retryUsed = true;
-            MsaaFastResult retry = QueryChainViaMsaaFast(target, pt, deadline, progress);
+            // The earlier descent saw the tree before it existed: walk it again.
+            descentCand.reset();
+            runDescent();
+            if (descentUsable()) {
+                winner = std::move(*descentCand);
+            }
+            MsaaFastResult retry;
+            if (!winner) {
+                retry = QueryChainViaMsaaFast(target, pt, deadline, progress);
+            }
             if (retry.usable && retry.best) {
                 winner = std::move(*retry.best);
             } else if (retry.best && !fast.best) {
@@ -3479,8 +3488,10 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             if (st->wantHelper.load() && !st->helperSpawned.load() && !helperTried && !session.process) {
                 // Prewarm: spawn the helper now (process start + COM/UIA init
                 // overlap the tray's screen grab and buffer build).
-                ensureHelper();
+                // Not under the lock: Start/Request on the tray thread take it.
                 st->wantHelper.store(false);
+                lock.unlock();
+                ensureHelper();
                 continue;
             }
             if (st->pending.has_value()) {
