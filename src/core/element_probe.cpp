@@ -3619,7 +3619,7 @@ bool ElementProbe::Prewarm() {
         return false;
     }
     state_ = std::move(st);
-    st->cv.notify_all();
+    state_->cv.notify_all();
     return true;
 }
 
