@@ -28,7 +28,7 @@ All screenshots are generated from synthetic test content (see [Screenshots](#sc
 - **Light by design.** Idle resident memory stays under 10 MB (working set and private working set). Pure Win32 and GDI+, no Direct3D, no GPU drivers, no runtime to install. Per-monitor DPI aware.
 - **Fully offline.** Pellic never connects to the network: no update checks, telemetry or crash reports. Captures and settings stay on your PC.
 
-The interface is available in Japanese and English. Pellic follows the display language of Windows: Japanese when that is Japanese, English otherwise.
+The interface is available in Japanese and English. The "Language" row in the settings window decides: "Auto" (the default) follows the display language of Windows — Japanese when that is Japanese, English otherwise — while "日本語" or "English" pins one language. A change applies at once, with no restart: the settings window, the gallery, the editor, the tray menu, tooltips and toasts switch over, an open gallery or editor included, and recordings started afterwards follow.
 
 ## Download
 
