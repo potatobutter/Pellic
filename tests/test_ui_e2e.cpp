@@ -780,7 +780,38 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(overlay.StickySnapTarget().active);
     ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
     ASSERT_TRUE(waitHover(onPane, winRect, 6000));
+    // The snapshot now arrives as its own frame after the answer: let it land
+    // and re-move so the pane chain is the one in hand before wheeling.
+    PumpMessages(400);
+    moveTo(onPane);
+    {
+        const auto chainBefore = overlay.ChainForTest();
+        std::printf("  sticky-wheel pre-wheel chain=%d probeRequests=%d local=%d\n",
+                    static_cast<int>(chainBefore.size()),
+                    static_cast<int>(overlay.HoverStatsForTest().probeRequests),
+                    static_cast<int>(overlay.HoverStatsForTest().localResolutions));
+        for (size_t i = 0; i < chainBefore.size(); ++i) {
+            std::printf("    pre level%zu [%ld,%ld,%ld,%ld] kind=%d mayDefault=%d\n", i,
+                        chainBefore[i].rect.left, chainBefore[i].rect.top, chainBefore[i].rect.right,
+                        chainBefore[i].rect.bottom, static_cast<int>(chainBefore[i].kind),
+                        chainBefore[i].mayBeDefault ? 1 : 0);
+        }
+    }
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
     wheel(onPane, -1);
+    {
+        const RECT hr = overlay.HoverRect();
+        const auto chainNow = overlay.ChainForTest();
+        std::printf("  sticky-wheel diag hover=[%ld,%ld,%ld,%ld] levelsUp=%d chain=%d sticky=%d kind=%d\n",
+                    hr.left, hr.top, hr.right, hr.bottom, overlay.LevelsUpForTest(),
+                    static_cast<int>(chainNow.size()), overlay.StickySnapTarget().active ? 1 : 0,
+                    static_cast<int>(overlay.StickySnapTarget().kind));
+        for (size_t i = 0; i < chainNow.size(); ++i) {
+            std::printf("    level%zu [%ld,%ld,%ld,%ld] kind=%d mayDefault=%d\n", i, chainNow[i].rect.left,
+                        chainNow[i].rect.top, chainNow[i].rect.right, chainNow[i].rect.bottom,
+                        static_cast<int>(chainNow[i].kind), chainNow[i].mayBeDefault ? 1 : 0);
+        }
+    }
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
     ASSERT_TRUE(!overlay.StickySnapTarget().active);
 
@@ -1693,6 +1724,277 @@ void TestElementProbeReplyTimeout(HINSTANCE hInst) {
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
+// Fast first answer: with the fake helper in slow-snapshot mode the real
+// answer frame arrives at once and its snapshot frame lags 700 ms behind.
+// The first result must be the real (non-snapshot) answer well before the
+// snapshot; the snapshot frame follows as its own result.
+void TestProbeFastAnswerBeforeSnapshot(HINSTANCE hInst) {
+    std::printf("Running TestProbeFastAnswerBeforeSnapshot...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("probe fast answer before snapshot");
+        return;
+    }
+    const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+    ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_FastAnswerTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"fast answer", WS_POPUP | WS_VISIBLE, 120, 80, 700, 500,
+                                 nullptr, nullptr, hInst, nullptr);
+    HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr && msgWnd != nullptr);
+    PumpMessages(50);
+    const POINT pt{300, 300};
+    ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"slow-snapshot");
+    pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+    pellic::ElementProbe probe;
+    const ULONGLONG t0 = ::GetTickCount64();
+    ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+    probe.Request(win, pt);
+    pellic::ElementProbeResult first;
+    pellic::ElementProbeResult snap;
+    ULONGLONG firstAt = 0;
+    ULONGLONG snapAt = 0;
+    int resultsSeen = 0;
+    while (::GetTickCount64() - t0 < 4000 && snapAt == 0) {
+        PumpMessages(10);
+        pellic::ElementProbeResult one;
+        if (!probe.TakeResult(one)) {
+            continue;
+        }
+        ++resultsSeen;
+        if (one.isInterim) {
+            continue;
+        }
+        if (one.isSnapshotFrame && snapAt == 0) {
+            snap = std::move(one);
+            snapAt = ::GetTickCount64() - t0;
+        } else if (!one.isSnapshotFrame && firstAt == 0) {
+            first = std::move(one);
+            firstAt = ::GetTickCount64() - t0;
+        }
+    }
+    std::printf("  fast-answer firstMs=%llu snapMs=%llu firstElems=%d snapEntries=%d results=%d\n",
+                static_cast<unsigned long long>(firstAt), static_cast<unsigned long long>(snapAt),
+                static_cast<int>(first.elements.size()), static_cast<int>(snap.snapshot.entries.size()),
+                resultsSeen);
+    probe.Stop();
+    ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ASSERT_TRUE(firstAt > 0 && firstAt < 1500);
+    ASSERT_TRUE(!first.isSnapshotFrame && !first.elements.empty());
+    ASSERT_TRUE(snapAt > firstAt + 300);
+    ASSERT_TRUE(snap.isSnapshotFrame && snap.snapshot.entries.size() >= 2);
+    ::DestroyWindow(msgWnd);
+    ::DestroyWindow(win);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+// Shared window for the real-helper snapshot tests: outer window, child pane,
+// child button inside the pane.
+struct SnapshotTestWindow {
+    WNDCLASSW wc{};
+    HWND win = nullptr;
+    HWND pane = nullptr;
+    HWND button = nullptr;
+    HWND msgWnd = nullptr;
+    RECT paneRect{};
+    RECT buttonRect{};
+    POINT panePt{};
+    POINT buttonPt{};
+};
+bool MakeSnapshotTestWindow(HINSTANCE hInst, const wchar_t* className, SnapshotTestWindow& out) {
+    out.wc.lpfnWndProc = ::DefWindowProcW;
+    out.wc.hInstance = hInst;
+    out.wc.lpszClassName = className;
+    out.wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    if (!::RegisterClassW(&out.wc)) {
+        return false;
+    }
+    out.win = ::CreateWindowExW(0, className, L"snapshot test", WS_POPUP | WS_VISIBLE, 120, 80, 900, 600,
+                                nullptr, nullptr, hInst, nullptr);
+    out.pane = out.win ? ::CreateWindowExW(0, className, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360,
+                                           out.win, reinterpret_cast<HMENU>(2), hInst, nullptr)
+                       : nullptr;
+    out.button = out.pane ? ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                              40, 40, 120, 44, out.pane, reinterpret_cast<HMENU>(3), hInst,
+                                              nullptr)
+                          : nullptr;
+    out.msgWnd = out.win ? ::CreateWindowExW(0, className, L"msg", WS_POPUP, -3000, -3000, 10, 10, nullptr,
+                                             nullptr, hInst, nullptr)
+                         : nullptr;
+    if (!out.win || !out.pane || !out.button || !out.msgWnd) {
+        return false;
+    }
+    PumpMessages(50);
+    ::GetWindowRect(out.pane, &out.paneRect);
+    ::GetWindowRect(out.button, &out.buttonRect);
+    out.panePt = POINT{out.paneRect.left + 400, out.paneRect.top + 250};
+    out.buttonPt = POINT{(out.buttonRect.left + out.buttonRect.right) / 2,
+                         (out.buttonRect.top + out.buttonRect.bottom) / 2};
+    return true;
+}
+void DestroySnapshotTestWindow(SnapshotTestWindow& w) {
+    if (w.msgWnd) ::DestroyWindow(w.msgWnd);
+    if (w.win) ::DestroyWindow(w.win);
+    ::UnregisterClassW(w.wc.lpszClassName, w.wc.hInstance);
+}
+bool ForceElementTests() {
+    wchar_t force[4]{};
+    return ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 && force[0] == L'1' &&
+           !pellic_test::IsCiRun();
+}
+
+// Slow FindAll keeps its entries: with the snapshot budget forced to 0 ms the
+// anchor walk's first FindAll already overruns it, but the fetched array must
+// still yield its nearest entries in the snapshot frame (not anchor-only).
+void TestSnapshotBudgetKeepsEntries(HINSTANCE hInst) {
+    std::printf("Running TestSnapshotBudgetKeepsEntries...\n");
+    if (!ForceElementTests() && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("snapshot budget keeps entries");
+        return;
+    }
+    SnapshotTestWindow w;
+    ASSERT_TRUE(MakeSnapshotTestWindow(hInst, L"Pellic_SnapBudgetTest", w));
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_BUDGET_MS", L"0");
+    pellic::ElementProbe probe;
+    const ULONGLONG t0 = ::GetTickCount64();
+    ASSERT_TRUE(probe.Start(w.msgWnd, WM_APP + 50));
+    probe.Request(w.win, w.panePt);
+    pellic::ElementProbeResult snap;
+    bool gotSnap = false;
+    while (::GetTickCount64() - t0 < 12000 && !gotSnap) {
+        PumpMessages(10);
+        pellic::ElementProbeResult one;
+        if (!probe.TakeResult(one)) {
+            continue;
+        }
+        if (one.isSnapshotFrame) {
+            snap = std::move(one);
+            gotSnap = true;
+        }
+    }
+    std::printf("  snap-budget gotSnap=%d entries=%d\n", gotSnap ? 1 : 0,
+                static_cast<int>(snap.snapshot.entries.size()));
+    probe.Stop();
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_BUDGET_MS", nullptr);
+    ASSERT_TRUE(gotSnap);
+    ASSERT_TRUE(snap.snapshot.entries.size() >= 2);
+    DestroySnapshotTestWindow(w);
+}
+
+// Interruption: with the snapshot walk artificially slowed (env sleep), a new
+// real request issued during the walk gets its answer without waiting for the
+// walk to finish.
+void TestSnapshotWalkInterruptedByRequest(HINSTANCE hInst) {
+    std::printf("Running TestSnapshotWalkInterruptedByRequest...\n");
+    if (!ForceElementTests() && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("snapshot walk interruption");
+        return;
+    }
+    SnapshotTestWindow w;
+    ASSERT_TRUE(MakeSnapshotTestWindow(hInst, L"Pellic_SnapInterruptTest", w));
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_SLEEP_MS", L"1500");
+    pellic::ElementProbe probe;
+    const ULONGLONG t0 = ::GetTickCount64();
+    ASSERT_TRUE(probe.Start(w.msgWnd, WM_APP + 50));
+    probe.Request(w.win, w.panePt);
+    ULONGLONG firstAt = 0;
+    ULONGLONG secondAt = 0;
+    ULONGLONG secondRequestedAt = 0;
+    pellic::ElementProbeResult second;
+    while (::GetTickCount64() - t0 < 8000 && secondAt == 0) {
+        PumpMessages(10);
+        pellic::ElementProbeResult one;
+        if (!probe.TakeResult(one)) {
+            continue;
+        }
+        if (one.isSnapshotFrame || one.isInterim) {
+            continue;
+        }
+        if (firstAt == 0) {
+            firstAt = ::GetTickCount64() - t0;
+            secondRequestedAt = ::GetTickCount64();
+            probe.Request(w.win, w.buttonPt);
+        } else {
+            second = std::move(one);
+            secondAt = ::GetTickCount64() - t0;
+        }
+    }
+    const ULONGLONG secondWait = secondAt && secondRequestedAt ? secondAt - (secondRequestedAt - t0) : 0;
+    std::printf("  snap-interrupt firstMs=%llu secondMs=%llu secondWaitMs=%llu elems=%d\n",
+                static_cast<unsigned long long>(firstAt), static_cast<unsigned long long>(secondAt),
+                static_cast<unsigned long long>(secondWait), static_cast<int>(second.elements.size()));
+    probe.Stop();
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_SLEEP_MS", nullptr);
+    ASSERT_TRUE(firstAt > 0);
+    ASSERT_TRUE(secondAt > 0 && secondWait < 1200);
+    ASSERT_TRUE(!second.elements.empty());
+    DestroySnapshotTestWindow(w);
+}
+
+// Late snapshot must not move a still highlight: the snapshot frame is stored
+// (a later move resolves from it) but injecting it changes nothing on screen.
+void TestLateSnapshotDoesNotMoveHighlight(HINSTANCE hInst) {
+    std::printf("Running TestLateSnapshotDoesNotMoveHighlight...\n");
+    const RECT screenRect{0, 0, 800, 600};
+    const RECT contentRect{0, 60, 800, 600};
+    const RECT innerRect{200, 200, 600, 500};
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+    ASSERT_TRUE(!desktop.Empty());
+    HWND appWin = ::CreateWindowExW(0, L"STATIC", L"late-snapshot-app", WS_POPUP, 0, 0, 800, 600,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(appWin != nullptr);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+    std::vector<pellic::WindowSnapRect> windows = {{appWin, screenRect}};
+    const POINT start{300, 300};
+    pellic::CaptureOverlay overlay;
+    overlay.SetInitialCursorPointForTest(start);
+    bool finished = false;
+    ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, windows,
+                              [&](pellic::CaptureResult) { finished = true; }));
+    HWND ov = overlay.Handle();
+    ASSERT_TRUE(ov != nullptr && overlay.ProbeRunningForTest());
+    pellic::ElementProbeResult answer;
+    answer.hwnd = appWin;
+    answer.point = start;
+    answer.elements.push_back(pellic::ElementRect{contentRect, pellic::ElementKind::Document});
+    answer.elements.push_back(pellic::ElementRect{RECT{start.x - 20, start.y - 10, start.x + 20, start.y + 10},
+                                                  pellic::ElementKind::Text});
+    ASSERT_TRUE(overlay.InjectProbeResultForTest(answer));
+    const auto sameRect = [](const RECT& a, const RECT& b) { return ::EqualRect(&a, &b) != FALSE; };
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+    // The late snapshot frame for that answer: stored, not applied.
+    pellic::ElementProbeResult snapFrame;
+    snapFrame.isSnapshotFrame = true;
+    snapFrame.hwnd = appWin;
+    snapFrame.point = start;
+    snapFrame.snapshot.anchorPath.push_back(
+        pellic::ElementRect{contentRect, pellic::ElementKind::Document});
+    snapFrame.snapshot.entries.push_back(
+        pellic::SnapshotEntry{contentRect, pellic::ElementKind::Document, -1});
+    snapFrame.snapshot.entries.push_back(pellic::SnapshotEntry{innerRect, pellic::ElementKind::Pane, 0});
+    ASSERT_TRUE(!overlay.InjectProbeResultForTest(snapFrame));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), contentRect));
+    // The next move resolves locally from the stored snapshot.
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(start.x + 10, start.y));
+    ASSERT_TRUE(sameRect(overlay.HoverRect(), innerRect));
+    overlay.Cancel();
+    PumpMessages(30);
+    ASSERT_TRUE(finished && !overlay.IsActive());
+    ::DestroyWindow(appWin);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
 // Registration delay: with PELLIC_ELEMENT_PROBE_REG_DELAY_MS the helper's focus
 // registration blocks for 6 s (a hung provider). The first real answer for a
 // healthy window must still land well before that (the registration runs off
@@ -1751,6 +2053,9 @@ void TestElementProbeRegistrationDelay(HINSTANCE hInst) {
             interimAt = ::GetTickCount64() - t0;
             continue;
         }
+        if (one.isSnapshotFrame) {
+            continue;
+        }
         res = std::move(one);
         got = true;
         gotAt = ::GetTickCount64() - t0;
@@ -1759,7 +2064,9 @@ void TestElementProbeRegistrationDelay(HINSTANCE hInst) {
     std::printf("  reg-delay interim=%d at %llu ms, real got=%d elapsedMs=%llu elems=%d\n", gotInterim ? 1 : 0,
                 static_cast<unsigned long long>(interimAt), got ? 1 : 0,
                 static_cast<unsigned long long>(gotAt), static_cast<int>(res.elements.size()));
-    ASSERT_TRUE(gotInterim);
+    // The interim may or may not precede the real answer now that the first
+    // answer no longer waits for registration; either way the real answer
+    // lands well before the blocked registration would finish.
     ASSERT_TRUE(got);
     ASSERT_TRUE(gotAt < 3500);
     ASSERT_TRUE(!res.elements.empty() && NearRect(res.elements.back().rect, paneRect));
@@ -1957,7 +2264,7 @@ void TestElementProbeHungProcess(HINSTANCE hInst) {
             if (!probe.TakeResult(one)) {
                 continue;
             }
-            if (one.isPrefetch || one.isPrefetchEnd) {
+            if (one.isPrefetch || one.isPrefetchEnd || one.isSnapshotFrame) {
                 continue;
             }
             if (one.isInterim) {
@@ -4875,6 +5182,10 @@ int main() {
     TestPrefetchPartialSnapshotFallsBack(hInst);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
+    TestProbeFastAnswerBeforeSnapshot(hInst);
+    TestSnapshotBudgetKeepsEntries(hInst);
+    TestSnapshotWalkInterruptedByRequest(hInst);
+    TestLateSnapshotDoesNotMoveHighlight(hInst);
     TestElementProbeRegistrationDelay(hInst);
     TestElementProbeHungProcess(hInst);
     TestElementPrefetchE2E(hInst);

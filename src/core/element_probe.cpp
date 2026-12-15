@@ -3155,7 +3155,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         }
         if (answered) {
             // The snapshot follows as its own frame; keep draining for it while idle.
-            snapshotPendingUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+            snapshotPendingUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
         }
         if (res.elements.empty()) {
             res.elements = QueryWin32ChildChain(req.hwnd, req.pt);

@@ -488,7 +488,9 @@ int wmain() {
         }
         if (modeStr == L"slow-snapshot") {
             // Real answer already sent; the snapshot frame lags 700 ms behind.
+            FakeLog("slow-snapshot sleeping");
             ::Sleep(700);
+            FakeLog("slow-snapshot writing");
             WireSnapshotElement entries[2];
             entries[0].rc = el.rc;
             entries[0].kind = 2;

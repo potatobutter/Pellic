@@ -75,6 +75,8 @@ public:
     // a window-transition hold suppresses the highlight, and when the snap master
     // toggle is off. Used by tests.
     RECT HoverRect() const noexcept { return (awaitingReveal_ || highlightHold_) ? RECT{} : hoverRect_; }
+    ElementChain ChainForTest() const { return chain_; }
+    int LevelsUpForTest() const noexcept { return levelsUp_; }
     // True once the deferred first reveal has shown the overlay window (tests assert the
     // window stays hidden until the first applied probe answer).
     bool IsRevealedForTest() const noexcept { return revealed_; }
