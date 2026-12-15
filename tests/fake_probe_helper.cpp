@@ -81,6 +81,9 @@ struct WireReplyHeader {
     uint32_t helperStartMs = 0;
     uint32_t source = 0;
     uint32_t flags = 0;
+    uint32_t rectMs = 0;
+    uint32_t rectCalls = 0;
+    uint64_t sentTickMs = 0;
 };
 struct WireSnapshotElement {
     RECT rc{};

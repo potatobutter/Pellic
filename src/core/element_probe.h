@@ -65,6 +65,18 @@ struct ElementProbeResult {
     uint32_t chainMs = 0;
     uint32_t helperStartMs = 0;
     bool retryUsed = false;
+    // First-answer diagnostics for the per-capture timing log (all GetTickCount64
+    // values on this machine, 0 when unknown): when the tray worker spawned the
+    // helper, when its UI Automation session was ready (first ready progress
+    // frame), when the helper wrote the answer frame, and when the tray worker
+    // read it. rectMs/rectCalls count the rectangle queries that built the
+    // chain (MSAA accLocation calls, or UIA descent FindAll calls + their time).
+    uint64_t helperSpawnedTickMs = 0;
+    uint64_t helperReadyTickMs = 0;
+    uint64_t answerSentTickMs = 0;
+    uint64_t answerReceivedTickMs = 0;
+    uint32_t rectQueryMs = 0;
+    uint32_t rectQueryCalls = 0;
 };
 
 class ElementProbe {
@@ -76,6 +88,12 @@ public:
 
     // `notify` receives `resultMsg` (no parameters) whenever a result is ready.
     bool Start(HWND notify, UINT resultMsg);
+    // Spawns the worker and the helper process now, before any request, so the
+    // process start + COM/UI Automation init overlap the screen grab and the
+    // overlay buffer build. No window is notified until Start() binds one (a
+    // prewarmed session adopts the notify target in Start()). Stop() always
+    // tears it down. Idempotent; a no-op once a session exists.
+    bool Prewarm();
     // `wantSnapshot` tells the helper the tray currently holds no usable snapshot for
     // this window (it was dropped, or the point missed it), so the helper must collect
     // and send one even when its anchor is unchanged; without it the helper may skip

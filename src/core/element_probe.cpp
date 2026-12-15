@@ -176,6 +176,15 @@ constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(30000);
 // (1500 ms): the overlay keeps showing the previous chain meanwhile, so a longer budget
 // only delays the new chain, never blocks hover.
 constexpr auto kQueryBudget = std::chrono::milliseconds(1200);
+// Slow-rectangle cutoff for the MSAA parent chain: on a slow notebook a
+// Chromium accLocation costs 30-45 ms per level (a 24-level chain then takes
+// 780-1160 ms), while a UIA descent answers the whole chain in ~150-240 ms.
+// When the average accLocation time over the first calls exceeds this, the
+// MSAA chain is abandoned at once and the descent answers instead, so the
+// first answer never scales as levels x delay. Cheap providers (Explorer
+// class apps, ~1-2 ms per call) stay on the MSAA chain.
+constexpr long long kSlowRectAvgMs = 15;
+constexpr int kSlowRectMinCalls = 2;
 // Snapshot collection (helper side): one bounded subtree walk inside the anchor, pruned to
 // a neighbourhood of the query point, so neighbouring controls are already known locally.
 constexpr int kSnapshotRadiusPx = 600;
@@ -225,6 +234,13 @@ struct WireReplyHeader {
     uint32_t helperStartMs = 0;
     uint32_t source = 0;
     uint32_t flags = 0;
+    // Rectangle-query diagnostics for the chain that produced this frame:
+    // total ms spent in accLocation (MSAA) or FindAllBuildCache (descent) and
+    // the call count, plus the GetTickCount64 when the helper wrote the frame.
+    // Zero on frames that carry no chain diagnosis (prefetch, progress).
+    uint32_t rectMs = 0;
+    uint32_t rectCalls = 0;
+    uint64_t sentTickMs = 0;
 };
 
 // One prefetch work item after a batch request header: the frozen window to collect.
@@ -301,6 +317,7 @@ struct DescentState {
     POINT pt{};
     std::chrono::steady_clock::time_point deadline;
     int calls = 0;
+    long long rectMs = 0;  // cumulative FindAllBuildCache time
     std::vector<ElementRect> path;
     std::vector<ElementRect> best;
     std::vector<ComPtr<IUIAutomationElement>> pathElements;
@@ -376,8 +393,13 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
         return;
     }
     ++st.calls;
+    const auto rectStart = std::chrono::steady_clock::now();
     ComPtr<IUIAutomationElementArray> kids;
-    if (FAILED(cur->FindAllBuildCache(TreeScope_Children, st.all, st.cache, kids.put())) || !kids) {
+    const HRESULT rectHr = cur->FindAllBuildCache(TreeScope_Children, st.all, st.cache, kids.put());
+    st.rectMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - rectStart)
+                     .count();
+    if (FAILED(rectHr) || !kids) {
         NoteCandidate(st);
         return;
     }
@@ -473,6 +495,12 @@ struct ChainCandidate {
     std::vector<ComPtr<IUIAutomationElement>> uiaElements;
     std::vector<ComPtr<IAccessible>> msaaElements;
     uint32_t source = kSrcNone;
+    // Rectangle-query cost of building this chain (see WireReplyHeader), and
+    // whether the MSAA walk was abandoned for exceeding the slow-rectangle
+    // cutoff (its partial rects must not be answered with).
+    uint32_t rectMs = 0;
+    uint32_t rectCalls = 0;
+    bool slowRect = false;
 };
 
 // Parent walk from an element already known to sit at the point up to the target window
@@ -785,12 +813,42 @@ ChainCandidate MsaaParentChain(const MsaaHit& hit, POINT pt,
     ::VariantInit(&child);
     child.vt = VT_I4;
     child.lVal = hit.childId;
+    // Test-only injection: simulate a slow accLocation provider (per-call
+    // sleep) so the slow-rectangle cutoff is exercisable deterministically.
+    long locDelayMs = 0;
+    {
+        wchar_t buf[16]{};
+        const DWORD n = ::GetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_ACCLOC_DELAY_MS", buf, 16);
+        if (n > 0 && n < 16) {
+            const long v = std::wcstol(buf, nullptr, 10);
+            locDelayMs = v > 0 ? (v > 5000 ? 5000 : v) : 0;
+        }
+    }
+    long long locMs = 0;
+    int locCalls = 0;
     for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
         RECT rc{};
         long role = -1;
         long w = 0;
         long h = 0;
+        const auto locStart = std::chrono::steady_clock::now();
+        if (locDelayMs > 0) {
+            ::Sleep(static_cast<DWORD>(locDelayMs));
+        }
         curAcc->accLocation(&rc.left, &rc.top, &w, &h, child);
+        locMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - locStart)
+                     .count();
+        ++locCalls;
+        cand.rectMs = static_cast<uint32_t>(locMs);
+        cand.rectCalls = static_cast<uint32_t>(locCalls);
+        // Slow-rectangle cutoff: once the average accLocation cost is over
+        // the budget, abandon this chain instead of paying it per level.
+        // The caller answers from the UIA descent instead.
+        if (locCalls >= kSlowRectMinCalls && locMs / locCalls > kSlowRectAvgMs) {
+            cand.slowRect = true;
+            break;
+        }
         rc.right = rc.left + w;
         rc.bottom = rc.top + h;
         VARIANT roleVar{};
@@ -859,6 +917,7 @@ void ConsiderMsaaChain(std::optional<ChainCandidate>& best, ChainCandidate cand)
 struct MsaaFastResult {
     std::optional<ChainCandidate> best;  // best chain seen (smallest leaf), usable or not
     bool usable = false;                 // best came from an anchor that settled the point
+    bool slowRect = false;               // an accLocation walk hit the slow-rectangle cutoff
     std::vector<MsaaHit> hits;           // every successful hit, anchor order
 };
 MsaaFastResult QueryChainViaMsaaFast(HWND target, POINT pt,
@@ -892,8 +951,22 @@ MsaaFastResult QueryChainViaMsaaFast(HWND target, POINT pt,
         }
         ChainCandidate cand = MsaaParentChain(hit, pt, deadline);
         cand.source = kSrcMsaa;
-        const bool usable = MsaaChainUsable(cand.rects, windowRect, pt);
         out.hits.push_back(std::move(hit));
+        if (cand.slowRect) {
+            // Rectangle queries are too slow to walk per level: stop here and
+            // let the caller answer from the UIA descent. The partial chain
+            // is not a candidate (it stops mid-tree), but the hit is kept for
+            // the conversion fallback.
+            out.slowRect = true;
+            if (!out.best) {
+                out.best = ChainCandidate{};
+                out.best->rectMs = cand.rectMs;
+                out.best->rectCalls = cand.rectCalls;
+                out.best->slowRect = true;
+            }
+            return out;
+        }
+        const bool usable = MsaaChainUsable(cand.rects, windowRect, pt);
         if (usable) {
             out.best = std::move(cand);
             out.usable = true;
@@ -1383,9 +1456,66 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
     }
     RECT windowRect{};
     ::GetWindowRect(target, &windowRect);
-    (void)windowRect;
     std::optional<ChainCandidate> winner;
-    MsaaFastResult fast = QueryChainViaMsaaFast(target, pt, deadline, progress);
+    const bool chromium = IsChromiumWindow(target, pt);
+    // Descent candidate, run first for Chromium windows (below) or later as
+    // the fallback; kept so neither path pays for it twice.
+    std::optional<ChainCandidate> descentCand;
+    const auto runDescent = [&]() {
+        if (descentCand) {
+            return;
+        }
+        if (progress) {
+            (*progress)(kStageDescent);
+        }
+        DescentState st;
+        st.cache = cache;
+        st.all = all;
+        st.pt = pt;
+        st.deadline = deadline;
+        Descend(result.root.p, st);
+        ChainCandidate cand;
+        cand.rects = st.best;
+        cand.uiaElements = std::move(st.bestElements);
+        cand.source = kSrcDescent;
+        cand.rectMs = static_cast<uint32_t>(st.rectMs);
+        cand.rectCalls = static_cast<uint32_t>(st.calls);
+        descentCand = std::move(cand);
+    };
+    // A descent chain settles the point when its leaf is a control or covers
+    // at most 70% of the window (the MsaaChainUsable rule, minus its
+    // window-level requirement: descent rects stop below the window root).
+    const auto descentUsable = [&]() {
+        if (!descentCand || descentCand->rects.empty() || RectArea(windowRect) <= 0) {
+            return false;
+        }
+        const ElementRect& leaf = descentCand->rects.back();
+        if (::PtInRect(&leaf.rect, pt) == FALSE || RectArea(leaf.rect) <= 0) {
+            return false;
+        }
+        return IsControlElementKind(leaf.kind) ||
+               RectArea(leaf.rect) * 10 <= RectArea(windowRect) * 7;
+    };
+    if (chromium) {
+        // Chromium first answer: never walk accLocation per level (30-45 ms
+        // per level on a slow notebook, 780-1160 ms for a deep page chain).
+        // The UIA descent reads cached rectangles from FindAllBuildCache --
+        // the whole chain measured 154-238 ms on that machine -- and follows
+        // every child containing the point (at most 3 per level, deepest /
+        // smallest leaf wins), so overlapping siblings resolve to what is
+        // really under the cursor, not merely the first containing child.
+        // A shallow descent (tree not materialized yet) falls through to the
+        // bounded MSAA/point/retry paths below, which is also where a slow
+        // accLocation provider is cut off and lands back here.
+        runDescent();
+        if (descentUsable()) {
+            winner = std::move(*descentCand);
+        }
+    }
+    MsaaFastResult fast;
+    if (!winner) {
+        fast = QueryChainViaMsaaFast(target, pt, deadline, progress);
+    }
     if (fast.usable && fast.best) {
         winner = std::move(*fast.best);
     }
@@ -1433,32 +1563,31 @@ ChainBuildResult BuildChainOnly(IUIAutomation* uia, IUIAutomationCacheRequest* c
         takePointLookup();
     }
     if (!winner) {
-        if (progress) {
-            (*progress)(kStageDescent);
-        }
-        DescentState st;
-        st.cache = cache;
-        st.all = all;
-        st.pt = pt;
-        st.deadline = deadline;
-        Descend(result.root.p, st);
-        ChainCandidate descentCand;
-        descentCand.rects = st.best;
-        descentCand.uiaElements = std::move(st.bestElements);
-        descentCand.source = kSrcDescent;
-        if (fast.best && !fast.best->rects.empty() && !descentCand.rects.empty()) {
+        // The descent may already have run (Chromium first path above);
+        // reuse it instead of paying for the same walk twice. When the
+        // MSAA walk was cut off for slow rectangles, its partial chain is
+        // not a candidate, so the descent answers on its own.
+        runDescent();
+        const bool fastUsable = fast.best && !fast.best->rects.empty() && !fast.slowRect;
+        if (fastUsable && descentCand && !descentCand->rects.empty()) {
             // The descent wins when it reached a strictly smaller leaf (raw
             // depth alone is misleading: MSAA chains carry duplicate pairs).
             const long long fastLeafArea = RectArea(fast.best->rects.back().rect);
-            const long long descentLeafArea = RectArea(descentCand.rects.back().rect);
+            const long long descentLeafArea = RectArea(descentCand->rects.back().rect);
             const bool descentWins = descentLeafArea < fastLeafArea ||
                                      (descentLeafArea == fastLeafArea &&
-                                      descentCand.rects.size() > fast.best->rects.size());
-            winner = descentWins ? std::move(descentCand) : std::move(*fast.best);
-        } else if (fast.best && !fast.best->rects.empty()) {
+                                      descentCand->rects.size() > fast.best->rects.size());
+            winner = descentWins ? std::move(*descentCand) : std::move(*fast.best);
+        } else if (fastUsable) {
             winner = std::move(*fast.best);
-        } else if (!descentCand.rects.empty()) {
-            winner = std::move(descentCand);
+        } else if (descentCand && !descentCand->rects.empty()) {
+            // Report the aborted MSAA attempt's rectangle cost too, so the
+            // timing log shows why this answer came from the descent.
+            if (fast.slowRect && fast.best) {
+                descentCand->rectMs += fast.best->rectMs;
+                descentCand->rectCalls += fast.best->rectCalls;
+            }
+            winner = std::move(*descentCand);
         }
     }
     if (!winner) {
@@ -1645,7 +1774,8 @@ struct OutFrames {
     // outside the truncated chain sends no snapshot (the tray keeps its previous one).
     bool Write(uint32_t tag, HWND hwnd, const std::vector<ElementRect>& chain,
                const ElementSnapshot& snapshotIn, int32_t anchorIndex, uint32_t chainMs = 0,
-               uint32_t helperStartMs = 0, uint32_t source = 0, uint32_t flags = 0) {
+               uint32_t helperStartMs = 0, uint32_t source = 0, uint32_t flags = 0,
+               uint32_t rectMs = 0, uint32_t rectCalls = 0) {
         ElementSnapshot snapshot = snapshotIn;
         const size_t cap = IsPrefetchSnapshotTag(tag) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
         if (snapshot.entries.size() > cap) {
@@ -1676,6 +1806,9 @@ struct OutFrames {
         header.helperStartMs = helperStartMs;
         header.source = source;
         header.flags = flags;
+        header.rectMs = rectMs;
+        header.rectCalls = rectCalls;
+        header.sentTickMs = ::GetTickCount64();
         std::lock_guard<std::mutex> lock(mutex);
         return WriteExact(out, &header, sizeof(header)) &&
                (wire.empty() ||
@@ -2310,7 +2443,9 @@ void HelperLoop(HANDLE in, HANDLE out) {
             elements.resize(kMaxWireRects);
         }
         if (!frames->Write(kWireReplyReal, reqHwnd, elements, ElementSnapshot{}, anchorIndex, chainMs,
-                           helperStartMs, source, flags)) {
+                           helperStartMs, source, flags,
+                           chainResult.hasWinner ? chainResult.winner.rectMs : 0,
+                           chainResult.hasWinner ? chainResult.winner.rectCalls : 0)) {
             break;
         }
         // Reply written: the idle gap for resuming prefetch runs from here.
@@ -2583,6 +2718,10 @@ struct ElementProbe::State {
     // Helper progress tracking (updated by the worker as progress frames are
     // demultiplexed; read by the timeout/cancel logs and Stop()).
     std::atomic<bool> helperSpawned{false};
+    // Prewarm() asks the worker to spawn the helper before any request.
+    std::atomic<bool> wantHelper{false};
+    std::atomic<uint64_t> helperSpawnedTickMs{0};
+    std::atomic<uint64_t> helperReadyTickMs{0};
     std::atomic<bool> regDone{false};
     std::atomic<bool> progressSeen{false};
     std::atomic<int> lastStage{-1};
@@ -2612,6 +2751,9 @@ struct HelperFrame {
     uint32_t helperStartMs = 0;
     uint32_t source = 0;
     uint32_t flags = 0;
+    uint32_t rectMs = 0;
+    uint32_t rectCalls = 0;
+    uint64_t sentTickMs = 0;
 };
 
 // Buffered reader for the overlapped reply pipe. Frames arrive as a stream (a real
@@ -2730,6 +2872,9 @@ public:
         frame.helperStartMs = header.helperStartMs;
         frame.source = header.source;
         frame.flags = header.flags;
+        frame.rectMs = header.rectMs;
+        frame.rectCalls = header.rectCalls;
+        frame.sentTickMs = header.sentTickMs;
         frame.elements.reserve(header.chainCount);
         for (uint32_t i = 0; i < header.chainCount; ++i) {
             frame.elements.push_back(ElementRect{wire[i].rc, KindFromWire(wire[i].kind)});
@@ -2934,6 +3079,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 session = HelperSession{};
             } else {
                 reader.Reset(session.fromChild);
+                st->helperSpawnedTickMs.store(::GetTickCount64());
                 st->helperSpawned.store(true);
                 st->regDone.store(false);
                 st->progressSeen.store(false);
@@ -2959,6 +3105,12 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             return;
         }
         st->progressSeen.store(true);
+        if (frame.stage == kStageUiaCreated) {
+            uint64_t expected = 0;
+            if (st->helperReadyTickMs.compare_exchange_strong(expected, ::GetTickCount64())) {
+                // first ready report wins
+            }
+        }
         st->lastStage.store(static_cast<int>(frame.stage));
         st->lastProgressElapsedMs.store(static_cast<long long>(frame.progressElapsedMs));
         if (frame.stage == kStageRegistrationDone) {
@@ -3150,6 +3302,12 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                     res.chainMs = frame.chainMs;
                     res.helperStartMs = frame.helperStartMs;
                     res.retryUsed = (frame.flags & kWireFlagRetry) != 0;
+                    res.rectQueryMs = frame.rectMs;
+                    res.rectQueryCalls = frame.rectCalls;
+                    res.answerSentTickMs = frame.sentTickMs;
+                    res.answerReceivedTickMs = ::GetTickCount64();
+                    res.helperSpawnedTickMs = st->helperSpawnedTickMs.load();
+                    res.helperReadyTickMs = st->helperReadyTickMs.load();
                     if (!firstAnswerLogged) {
                         firstAnswerLogged = true;
                         const long long totalMs = static_cast<long long>(
@@ -3163,6 +3321,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                                               L", chain=" + std::to_wstring(frame.chainMs) +
                                               L" ms, levels=" +
                                               std::to_wstring(res.elements.size()) +
+                                              L", rectCalls=" +
+                                              std::to_wstring(frame.rectCalls) +
+                                              L", rectMs=" + std::to_wstring(frame.rectMs) +
                                               L", retry=" + std::to_wstring(res.retryUsed ? 1 : 0) +
                                               L", snapshot=pending");
                     }
@@ -3303,17 +3464,24 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             // real/prefetch requests still wake it immediately. Without outstanding
             // frames the worker sleeps until signalled (no idle polling).
             const bool snapPending = snapshotPending;
+            const auto wakeWanted = [&] {
+                return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value() ||
+                       (st->wantHelper.load() && !st->helperSpawned.load());
+            };
             if (framesOutstanding || snapPending) {
-                st->cv.wait_for(lock, std::chrono::milliseconds(30), [&] {
-                    return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
-                });
+                st->cv.wait_for(lock, std::chrono::milliseconds(30), wakeWanted);
             } else {
-                st->cv.wait(lock, [&] {
-                    return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
-                });
+                st->cv.wait(lock, wakeWanted);
             }
             if (st->stop.load()) {
                 break;
+            }
+            if (st->wantHelper.load() && !st->helperSpawned.load() && !helperTried && !session.process) {
+                // Prewarm: spawn the helper now (process start + COM/UIA init
+                // overlap the tray's screen grab and buffer build).
+                ensureHelper();
+                st->wantHelper.store(false);
+                continue;
             }
             if (st->pending.has_value()) {
                 realReq = takeRealLocked();
@@ -3416,6 +3584,16 @@ ElementProbe::~ElementProbe() {
 }
 
 bool ElementProbe::Start(HWND notify, UINT resultMsg) {
+    if (state_) {
+        // A prewarmed session adopts its notify target here; the helper it
+        // already spawned (and its registration) keeps running.
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (!state_->stop.load()) {
+            state_->notify = notify;
+            state_->resultMsg = resultMsg;
+            return true;
+        }
+    }
     Stop();
     auto st = std::make_shared<State>();
     st->notify = notify;
@@ -3426,6 +3604,22 @@ bool ElementProbe::Start(HWND notify, UINT resultMsg) {
         return false;
     }
     state_ = std::move(st);
+    return true;
+}
+
+bool ElementProbe::Prewarm() {
+    if (state_) {
+        return true;
+    }
+    auto st = std::make_shared<State>();
+    st->wantHelper.store(true);
+    try {
+        std::thread(WorkerMain, st).detach();
+    } catch (...) {
+        return false;
+    }
+    state_ = std::move(st);
+    st->cv.notify_all();
     return true;
 }
 
