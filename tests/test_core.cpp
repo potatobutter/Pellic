@@ -1540,6 +1540,50 @@ void TestSettingsPersistence() {
       ASSERT_TRUE(!got.stickySnapTarget.active);
       ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Size); }
 
+    // Interface language: `auto` (the default), `ja` and `en` round-trip under one stable key, a
+    // missing file keeps `auto`, and an unknown or differently-cased value is read the same way as
+    // the rest of settings.ini.
+    for (const pellic::UiLanguagePreference preference :
+         {pellic::UiLanguagePreference::Auto, pellic::UiLanguagePreference::Japanese,
+          pellic::UiLanguagePreference::English}) {
+        pellic::AppSettings languageSettings;
+        languageSettings.language = preference;
+        ASSERT_TRUE(pellic::SaveSettings(languageSettings));
+        ASSERT_TRUE(
+            ReadTextFile(settingsPath.wstring()).find(
+                std::string("language=") + pellic::UiLanguagePreferenceIniValue(preference)) !=
+            std::string::npos);
+        ASSERT_TRUE(pellic::LoadSettings().language == preference);
+    }
+    writeIni("");
+    ASSERT_TRUE(pellic::LoadSettings().language == pellic::UiLanguagePreference::Auto);
+    writeIni("language=banana\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().language == pellic::UiLanguagePreference::Auto);
+    writeIni("language=JA\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().language == pellic::UiLanguagePreference::Japanese);
+    writeIni("language=en\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().language == pellic::UiLanguagePreference::English);
+    writeIni("language= auto \r\n");
+    ASSERT_TRUE(pellic::LoadSettings().language == pellic::UiLanguagePreference::Auto);
+    pellic::UiLanguagePreference parsed = pellic::UiLanguagePreference::Auto;
+    ASSERT_TRUE(pellic::ParseUiLanguagePreference("en", parsed) &&
+                parsed == pellic::UiLanguagePreference::English);
+    parsed = pellic::UiLanguagePreference::English;
+    ASSERT_TRUE(!pellic::ParseUiLanguagePreference("japanese", parsed) &&
+                parsed == pellic::UiLanguagePreference::English);  // garbage keeps the old value
+
+    // What a child process does: read the file, apply it, then look a text up.
+    writeIni("language=en\r\n");
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+    pellic::ApplyUiLanguagePreference(pellic::LoadSettings().language);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::SettingsTitle)) == L"Pellic Settings");
+    writeIni("language=ja\r\n");
+    pellic::ApplyUiLanguagePreference(pellic::LoadSettings().language);
+    ASSERT_TRUE(
+        std::wstring(pellic::UiText(pellic::UiTextId::SettingsTitle)) == L"Pellic \u8a2d\u5b9a");
+
+    // Leave the process in the default state for the tests after this one.
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Auto);
     pellic::SetSettingsPathOverrideForTest(L"");
 }
 
@@ -3689,14 +3733,14 @@ void TestSettingsLayout() {
     std::printf("Running TestSettingsLayout...\n");
     namespace sl = pellic::settings_layout;
 
-    // Grouped cards: general (4 rows), saving (1), snap (4), hotkeys (6).
-    ASSERT_EQ(sl::CardRowCount(sl::Card::General), 4);
+    // Grouped cards: general (5 rows, the interface language last), saving (1), snap (4), hotkeys (6).
+    ASSERT_EQ(sl::CardRowCount(sl::Card::General), 5);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Saving), 1);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 4);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Hotkey), pellic::kHotkeyActionCount);
     const volatile int settingRowCount = sl::kSettingRowCount;
-    ASSERT_EQ(settingRowCount, 9);
-    ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 4 * sl::kRowHeightDip);
+    ASSERT_EQ(settingRowCount, 10);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 5 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 4 * sl::kRowHeightDip);
     const volatile int rowHeightDip = sl::kRowHeightDip;
     ASSERT_TRUE(rowHeightDip >= 44 && rowHeightDip <= 48);
@@ -3706,10 +3750,11 @@ void TestSettingsLayout() {
     ASSERT_EQ(sl::SettingRowTopDip(1), sl::SettingRowTopDip(0) + sl::kRowHeightDip);
     ASSERT_EQ(sl::SettingRowTopDip(2), sl::SettingRowTopDip(1) + sl::kRowHeightDip);
     ASSERT_EQ(sl::SettingRowTopDip(3), sl::SettingRowTopDip(2) + sl::kRowHeightDip);
-    ASSERT_EQ(sl::SettingRowTopDip(4), sl::CardTopDip(sl::Card::Saving));
-    ASSERT_EQ(sl::SettingRowTopDip(5), sl::CardTopDip(sl::Card::Snap));
-    ASSERT_EQ(sl::SettingRowTopDip(7), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
-    ASSERT_EQ(sl::SettingRowTopDip(8), sl::CardTopDip(sl::Card::Snap) + 3 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(4), sl::SettingRowTopDip(3) + sl::kRowHeightDip);  // language row
+    ASSERT_EQ(sl::SettingRowTopDip(5), sl::CardTopDip(sl::Card::Saving));
+    ASSERT_EQ(sl::SettingRowTopDip(6), sl::CardTopDip(sl::Card::Snap));
+    ASSERT_EQ(sl::SettingRowTopDip(8), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(9), sl::CardTopDip(sl::Card::Snap) + 3 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardTopDip(sl::Card::Saving),
               sl::CardTopDip(sl::Card::General) + sl::CardHeightDip(sl::Card::General) + sl::kCardGapDip);
     ASSERT_EQ(sl::HotkeyRowTopDip(0), sl::CardTopDip(sl::Card::Hotkey) + sl::kHotkeyCardPadDip);
@@ -3718,8 +3763,10 @@ void TestSettingsLayout() {
     // Content height ends exactly at the last hotkey row plus pad.
     ASSERT_EQ(sl::ContentHeightDip(),
               sl::HotkeyRowTopDip(5) + sl::kHotkeyRowDip + sl::kHotkeyCardPadDip + sl::kOuterPadBottomDip);
-    // The compact layout is far shorter than the old one-card-per-setting form.
-    ASSERT_TRUE(sl::ContentHeightDip() < 700);
+    // The compact layout is far shorter than the old one-card-per-setting form, even with the
+    // language row added.
+    ASSERT_TRUE(sl::ContentHeightDip() == 744);
+    ASSERT_TRUE(sl::ContentHeightDip() < 760);
 
     // Scroll clamping.
     ASSERT_EQ(sl::MaxScrollPx(1000, 400), 600);
@@ -3816,6 +3863,56 @@ void TestSettingsLayout() {
     ASSERT_EQ(scaledLast.bottom - scaledLast.top, swatchSize * 3 / 2);
     ASSERT_EQ(scaledLast.right, cardInnerRight * 3 / 2);
     ASSERT_EQ(scaledLast.right - scaledFirst.left, swatchRowWidth * 3 / 2);
+
+    // Language row (the last general-card row): a three-item segmented track, right-aligned and flush
+    // with the card padding like the auto-hide track, with room left for the label.
+    const volatile int languageSegments = sl::kLanguageSegmentCount;
+    ASSERT_EQ(languageSegments, 3);
+    const volatile int languageItemW = sl::kLanguageSegmentWidthDip;
+    const volatile int languageItemH = sl::kLanguageSegmentHeightDip;
+    const volatile int languageInset = sl::kLanguageSegmentInsetDip;
+    const volatile int languageGap = sl::kLanguageSegmentGapDip;
+    ASSERT_TRUE(languageItemW >= 54 && languageItemW <= 64);  // "English" fits at 200 %
+    const int languageTrackW =
+        languageInset * 2 + languageSegments * languageItemW + (languageSegments - 1) * languageGap;
+    const int languageRowTop = sl::SettingRowTopDip(4);
+    const sl::SwatchRect languageTrack = sl::SegmentTrackIn(
+        languageRowTop, rowH, cardInnerRight, languageSegments, languageItemW, languageItemH,
+        languageGap, languageInset);
+    ASSERT_EQ(languageTrack.right, cardInnerRight);
+    ASSERT_EQ(languageTrack.right - languageTrack.left, languageTrackW);
+    ASSERT_EQ(languageTrack.top - languageRowTop, languageRowTop + rowH - languageTrack.bottom);
+    ASSERT_TRUE(languageTrack.left >= cardInnerLeft + 150);  // room for the language label
+    const sl::SwatchRect firstItem = sl::SegmentItemIn(
+        languageTrack, 0, languageSegments, languageItemW, languageItemH, languageGap, languageInset);
+    const sl::SwatchRect secondItem = sl::SegmentItemIn(
+        languageTrack, 1, languageSegments, languageItemW, languageItemH, languageGap, languageInset);
+    const sl::SwatchRect lastItem = sl::SegmentItemIn(
+        languageTrack, languageSegments - 1, languageSegments, languageItemW, languageItemH,
+        languageGap, languageInset);
+    ASSERT_EQ(firstItem.left, languageTrack.left + languageInset);
+    ASSERT_EQ(firstItem.top, languageTrack.top + languageInset);
+    ASSERT_EQ(firstItem.right - firstItem.left, languageItemW);
+    ASSERT_EQ(secondItem.left - firstItem.right, languageGap);
+    ASSERT_EQ(lastItem.right, languageTrack.right - languageInset);
+    ASSERT_EQ(lastItem.top, firstItem.top);
+    // The index is clamped, and an empty control has no width to hit.
+    ASSERT_EQ(sl::SegmentItemIn(languageTrack, 99, languageSegments, languageItemW, languageItemH,
+                                languageGap, languageInset).left,
+              lastItem.left);
+    ASSERT_EQ(sl::SegmentItemIn(languageTrack, -4, languageSegments, languageItemW, languageItemH,
+                                languageGap, languageInset).left,
+              firstItem.left);
+    const sl::SwatchRect emptyTrack = sl::SegmentTrackIn(
+        languageRowTop, rowH, cardInnerRight, 0, languageItemW, languageItemH, languageGap,
+        languageInset);
+    ASSERT_EQ(emptyTrack.right - emptyTrack.left, 0);
+    // The same helper lays out the four-item gallery auto-hide track unchanged.
+    const sl::SwatchRect autoHideTrack =
+        sl::SegmentTrackIn(sl::SettingRowTopDip(2), rowH, cardInnerRight, 4, 42, languageItemH,
+                           languageGap, languageInset);
+    ASSERT_EQ(autoHideTrack.right, cardInnerRight);
+    ASSERT_EQ(autoHideTrack.right - autoHideTrack.left, languageInset * 2 + 4 * 42 + 3 * languageGap);
 }
 
 namespace {
@@ -3917,6 +4014,10 @@ void TestLogging() {
 }
 
 void TestUiText() {
+    // Start without a setting so the checks below see the Windows display language.
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Auto);
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+
     // The first preferred UI language decides: only a Japanese tag selects Japanese, and an empty
     // list falls back to the Windows default UI language.
     const LANGID japaneseId = MAKELANGID(LANG_JAPANESE, SUBLANG_DEFAULT);
@@ -3979,6 +4080,25 @@ void TestUiText() {
     pellic::SetUiLanguageOverrideForTest(std::nullopt);
     const pellic::UiLanguage detected = pellic::CurrentUiLanguage();
     ASSERT_TRUE(detected == pellic::UiLanguage::Japanese || detected == pellic::UiLanguage::English);
+
+    // The setting comes first, then the Windows display language, and the test override stays above
+    // both: `ja` wins over an English Windows, `en` over a Japanese one, `auto` goes back to the
+    // detection, and the override beats whatever the setting says.
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Japanese);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"\u7d42\u4e86");
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::English);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::English);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"Exit");
+    pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::Japanese);
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"\u7d42\u4e86");
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::English);
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Auto);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == detected);
+    ASSERT_TRUE(std::wstring(pellic::UiLanguageCode(pellic::UiLanguage::Japanese)) == L"ja");
+    ASSERT_TRUE(std::wstring(pellic::UiLanguageCode(pellic::UiLanguage::English)) == L"en");
 }
 
 int main() {

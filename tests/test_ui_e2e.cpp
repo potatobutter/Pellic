@@ -3415,8 +3415,8 @@ void TestSettingsWindowLiveE2E(
         scrollPxNow = (std::max)(0, contentPx - clientH);
     };
 
-    // Click a row's toggle, scrolling it into view first when it is off-screen.
-    auto clickRowToggle = [&](int row) {
+    // Scroll `row` into view when it is off-screen and return its center Y.
+    auto rowCenterVisibleY = [&](int row) {
         int y = rowCenterY(row);
         if (y < 0 || y >= clientH) {
             const int contentCy = pellic::ScaleDip(sl::SettingRowTopDip(row), dpi) + rowHpx / 2;
@@ -3427,7 +3427,12 @@ void TestSettingsWindowLiveE2E(
             }
             y = rowCenterY(row);
         }
-        clickAt(toggleX, y);
+        return y;
+    };
+
+    // Click a row's toggle, scrolling it into view first when it is off-screen.
+    auto clickRowToggle = [&](int row) {
+        clickAt(toggleX, rowCenterVisibleY(row));
     };
 
     const int inset = pellic::ScaleDip(3, dpi);
@@ -3467,27 +3472,27 @@ void TestSettingsWindowLiveE2E(
     ASSERT_EQ(changedCount, 5);
     ASSERT_TRUE(lastSettings.launchAtStartup);
 
-    // Nested snap toggles (rows 5/6/7 in the snap card): the regions toggle is inert
+    // Nested snap toggles (rows 6/7/8 in the snap card): the regions toggle is inert
     // while the master snap toggle is off, and the small-elements toggle is inert
     // while regions is off.
     ASSERT_TRUE(lastSettings.snapEnabled && lastSettings.snapRegions && lastSettings.snapSmallElements);
-    clickRowToggle(5);
+    clickRowToggle(6);
     ASSERT_EQ(changedCount, 6);
     ASSERT_TRUE(!lastSettings.snapEnabled);
-    clickRowToggle(6);
+    clickRowToggle(7);
     ASSERT_EQ(changedCount, 6);
-    clickRowToggle(5);
+    clickRowToggle(6);
     ASSERT_EQ(changedCount, 7);
     ASSERT_TRUE(lastSettings.snapEnabled);
-    clickRowToggle(6);
+    clickRowToggle(7);
     ASSERT_EQ(changedCount, 8);
     ASSERT_TRUE(!lastSettings.snapRegions);
-    clickRowToggle(7);
+    clickRowToggle(8);
     ASSERT_EQ(changedCount, 8);
-    clickRowToggle(6);
+    clickRowToggle(7);
     ASSERT_EQ(changedCount, 9);
     ASSERT_TRUE(lastSettings.snapRegions);
-    clickRowToggle(7);
+    clickRowToggle(8);
     ASSERT_EQ(changedCount, 10);
     ASSERT_TRUE(!lastSettings.snapSmallElements);
 
@@ -3508,7 +3513,7 @@ void TestSettingsWindowLiveE2E(
     ASSERT_TRUE(clientH < contentPx);
     ASSERT_EQ(scrollPxNow, 0);
 
-    // Mouse wheel: two notches down, then click the lossless toggle (row 4) at
+    // Mouse wheel: two notches down, then click the lossless toggle (row 5) at
     // its scrolled offset.
     {
         POINT center{clientW / 2, clientH / 2};
@@ -3520,7 +3525,7 @@ void TestSettingsWindowLiveE2E(
         PumpMessages(20);
         scrollPxNow = 2 * pellic::ScaleDip(sl::kWheelStepDip, dpi);
     }
-    clickAt(toggleX, rowCenterY(4));
+    clickAt(toggleX, rowCenterY(5));
     ASSERT_EQ(changedCount, 11);
     ASSERT_TRUE(lastSettings.imageFormat == pellic::ImageFormat::Png);
 
@@ -3571,10 +3576,236 @@ void TestSettingsWindowLiveE2E(
         winBefore.bottom - winBefore.top, SWP_NOZORDER);
     PumpMessages(40);
 
+    // The language row (the last row of the general card): a click changes the setting and the
+    // visible text at once, with no restart. It sits below the test override, so the override is
+    // cleared for these clicks and restored afterwards for the caller.
+    const int langItemW = pellic::ScaleDip(sl::kLanguageSegmentWidthDip, dpi);
+    const int langGap = pellic::ScaleDip(sl::kLanguageSegmentGapDip, dpi);
+    const int langInset = pellic::ScaleDip(sl::kLanguageSegmentInsetDip, dpi);
+    const int langTrackW = langInset * 2 + sl::kLanguageSegmentCount * langItemW +
+                           (sl::kLanguageSegmentCount - 1) * langGap;
+    const int langTrackLeft = (clientW - padX) - cardPadX - langTrackW;
+    auto clickLanguageSegment = [&](int index) {
+        clickAt(langTrackLeft + langInset + index * (langItemW + langGap) + langItemW / 2,
+                rowCenterVisibleY(4));
+    };
+    auto windowTitle = [&]() -> std::wstring {
+        wchar_t buf[256]{};
+        ::GetWindowTextW(hwnd, buf, static_cast<int>(std::size(buf)));
+        return buf;
+    };
+
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+    const pellic::UiLanguage detectedBefore = pellic::CurrentUiLanguage();
+
+    clickLanguageSegment(2);  // "English"
+    ASSERT_EQ(changedCount, 13);
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::English);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::English);
+    ASSERT_EQ(windowTitle(), std::wstring(L"Pellic Settings"));
+
+    clickLanguageSegment(1);  // the Japanese segment reads in Japanese in both languages
+    ASSERT_EQ(changedCount, 14);
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::Japanese);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::Japanese);
+    ASSERT_EQ(windowTitle(), std::wstring(L"Pellic 設定"));
+
+    clickLanguageSegment(0);  // back to auto: the Windows display language decides again
+    ASSERT_EQ(changedCount, 15);
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::Auto);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == detectedBefore);
+    ASSERT_EQ(windowTitle(), std::wstring(pellic::UiText(pellic::UiTextId::SettingsTitle)));
+    // The caller renders its screenshots in `language`.
+    pellic::SetUiLanguageOverrideForTest(language);
+
     settingsWnd.CloseAndRelease();
     PumpMessages(20);
     ASSERT_TRUE(closedFired);
     ASSERT_TRUE(!settingsWnd.IsOpen());
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+// An already-open gallery and an editor with an unsaved edit follow a language change: both repaint
+// and re-measure in place, with no reopening, the editor keeps its work and the gallery its selection,
+// and switching back renders exactly what was there before. The settings callback below is the one
+// PellicApp installs (apply the language, then refresh the open windows).
+void TestLanguageFollowsOpenWindows(
+    HINSTANCE hInst,
+    const std::vector<std::wstring>& seededPaths,
+    const std::filesystem::path& tmpDir) {
+    std::printf("Running TestLanguageFollowsOpenWindows...\n");
+    // The language row sits below the test override, so these checks drive the real setting.
+    pellic::SetUiLanguageOverrideForTest(std::nullopt);
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Japanese);
+    pellic::AppSettings settings;
+    settings.language = pellic::UiLanguagePreference::Japanese;
+
+    pellic::GalleryWindow gallery;
+    const pellic::GalleryCallbacks galleryCb{};
+    ASSERT_TRUE(gallery.Show(hInst, nullptr, galleryCb, false));
+    PumpMessages(60);
+
+    pellic::EditorWindow editor;
+    const pellic::EditorCallbacks editorCb{};
+    ASSERT_TRUE(editor.Open(hInst, nullptr, seededPaths[0], editorCb));
+    PumpMessages(60);
+
+    pellic::SettingsWindow settingsWnd;
+    int changedCount = 0;
+    pellic::AppSettings lastSettings{};
+    pellic::SettingsCallbacks settingsCb;
+    settingsCb.onSettingsChanged = [&](const pellic::AppSettings& updated) {
+        ++changedCount;
+        lastSettings = updated;
+        pellic::ApplyUiLanguagePreference(updated.language);
+        gallery.RefreshLanguage();
+        editor.RefreshLanguage();
+    };
+    ASSERT_TRUE(settingsWnd.Open(hInst, nullptr, settings, false, settingsCb));
+    PumpMessages(60);
+
+    const HWND galleryHwnd = gallery.Handle();
+    const HWND editorHwnd = editor.Handle();
+    const HWND settingsHwnd = settingsWnd.Handle();
+    ASSERT_TRUE(galleryHwnd != nullptr && editorHwnd != nullptr && settingsHwnd != nullptr);
+
+    const auto windowTitle = [](HWND wnd) {
+        wchar_t buf[256]{};
+        ::GetWindowTextW(wnd, buf, static_cast<int>(std::size(buf)));
+        return std::wstring(buf);
+    };
+    const auto snapshot = [&](HWND wnd, const wchar_t* name) {
+        const std::wstring path = (tmpDir / name).wstring();
+        std::vector<uint8_t> bytes;
+        ASSERT_TRUE(SaveWindowSnapshotPng(wnd, path));
+        ASSERT_TRUE(ReadAllFileBytes(path, bytes));
+        return bytes;
+    };
+
+    // An unsaved edit in the editor: the rectangle tool and one drag inside the canvas, so the title
+    // carries the dirty dot from here on.
+    const float editorDpi = pellic::GetWindowDpiScale(editorHwnd);
+    RECT editorClient{};
+    ASSERT_TRUE(::GetClientRect(editorHwnd, &editorClient) != FALSE);
+    const int editorCx = static_cast<int>(editorClient.right) / 2;
+    const int editorCy = static_cast<int>(editorClient.bottom) / 2 +
+                         pellic::ScaleDip(26, editorDpi);  // below the toolbar
+    ::SendMessageW(editorHwnd, WM_KEYDOWN, 'R', 0);
+    ::SendMessageW(editorHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(editorCx - 60, editorCy - 40));
+    ::SendMessageW(editorHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(editorCx + 60, editorCy + 40));
+    ::SendMessageW(editorHwnd, WM_LBUTTONUP, 0, MAKELPARAM(editorCx + 60, editorCy + 40));
+    PumpMessages(40);
+    const std::wstring dirtyTitle = windowTitle(editorHwnd);
+    ASSERT_TRUE(dirtyTitle.find(L'\u2022') != std::wstring::npos);
+
+    // A selection in the gallery: the oldest card (top-left).
+    {
+        RECT galleryClient{};
+        ASSERT_TRUE(::GetClientRect(galleryHwnd, &galleryClient) != FALSE);
+        const float galleryDpi = pellic::GetWindowDpiScale(galleryHwnd);
+        const int clientW = static_cast<int>(galleryClient.right);
+        const int headerH = pellic::ScaleDip(44, galleryDpi);
+        const int padLeft = pellic::ScaleDip(12, galleryDpi);
+        const int padRight = pellic::ScaleDip(14, galleryDpi);
+        const int padTop = pellic::ScaleDip(12, galleryDpi);
+        const int gap = pellic::ScaleDip(10, galleryDpi);
+        const int availW = (std::max)(0, clientW - padLeft - padRight);
+        const int cardW = (std::max)(40, (availW - gap * 2) / 3);
+        const int cardH = pellic::ScaleDip(129, galleryDpi);
+        const int cardX = padLeft + cardW / 2;
+        const int cardY = headerH + padTop + cardH / 2;
+        ::SendMessageW(galleryHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cardX, cardY));
+        ::SendMessageW(galleryHwnd, WM_LBUTTONUP, 0, MAKELPARAM(cardX, cardY));
+        PumpMessages(30);
+        ASSERT_EQ(gallery.SelectedPaths().size(), size_t{1});
+    }
+
+    const std::vector<uint8_t> editorJapanese =
+        snapshot(editorHwnd, L"language_follows_editor_ja.png");
+
+    // The settings window's own language row (row 4, the last of the general card).
+    const float settingsDpi = pellic::GetWindowDpiScale(settingsHwnd);
+    RECT settingsClient{};
+    ASSERT_TRUE(::GetClientRect(settingsHwnd, &settingsClient) != FALSE);
+    const int settingsW = static_cast<int>(settingsClient.right);
+    const int settingsH = static_cast<int>(settingsClient.bottom);
+    const int padX = pellic::ScaleDip(pellic::settings_layout::kOuterPadXDip, settingsDpi);
+    const int cardPadX = pellic::ScaleDip(pellic::settings_layout::kCardPadXDip, settingsDpi);
+    const int langItemW = pellic::ScaleDip(pellic::settings_layout::kLanguageSegmentWidthDip, settingsDpi);
+    const int langGap = pellic::ScaleDip(pellic::settings_layout::kLanguageSegmentGapDip, settingsDpi);
+    const int langInset = pellic::ScaleDip(pellic::settings_layout::kLanguageSegmentInsetDip, settingsDpi);
+    const int langTrackW = langInset * 2 +
+                           pellic::settings_layout::kLanguageSegmentCount * langItemW +
+                           (pellic::settings_layout::kLanguageSegmentCount - 1) * langGap;
+    const int langTrackLeft = (settingsW - padX) - cardPadX - langTrackW;
+    // Scroll the row into view when the content is taller than the client, then click inside it.
+    const int contentH = pellic::ScaleDip(pellic::settings_layout::ContentHeightDip(), settingsDpi);
+    const int langRowCy = pellic::ScaleDip(pellic::settings_layout::SettingRowTopDip(4), settingsDpi) +
+                          pellic::ScaleDip(pellic::settings_layout::kRowHeightDip, settingsDpi) / 2;
+    if (contentH > settingsH) {
+        ::SendMessageW(settingsHwnd, WM_KEYDOWN, VK_END, 0);
+        PumpMessages(20);
+    }
+    const int langRowY = (std::min)(langRowCy - (std::max)(0, contentH - settingsH),
+                                    settingsH - pellic::ScaleDip(8, settingsDpi));
+    const auto clickLanguageSegment = [&](int index) {
+        const int x = langTrackLeft + langInset + index * (langItemW + langGap) + langItemW / 2;
+        ::SendMessageW(settingsHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, langRowY));
+        ::SendMessageW(settingsHwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, langRowY));
+        PumpMessages(40);
+    };
+
+    clickLanguageSegment(2);  // "English"
+    ASSERT_EQ(changedCount, 1);
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::English);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::English);
+    ASSERT_EQ(windowTitle(settingsHwnd), std::wstring(L"Pellic Settings"));
+    // The same windows are still open, so nothing was reopened, and the unsaved edit survived.
+    ASSERT_TRUE(gallery.Handle() == galleryHwnd && editor.Handle() == editorHwnd);
+    ASSERT_EQ(windowTitle(editorHwnd), dirtyTitle);
+    ASSERT_EQ(gallery.SelectedPaths().size(), size_t{1});
+    const std::vector<uint8_t> editorEnglish =
+        snapshot(editorHwnd, L"language_follows_editor_en.png");
+    ASSERT_TRUE(editorEnglish != editorJapanese);  // the editor redrew its toolbar in English
+
+    clickLanguageSegment(1);  // the Japanese segment reads in Japanese in both languages
+    ASSERT_EQ(changedCount, 2);
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::Japanese);
+    ASSERT_TRUE(pellic::CurrentUiLanguage() == pellic::UiLanguage::Japanese);
+    ASSERT_EQ(windowTitle(settingsHwnd), std::wstring(L"Pellic \u8a2d\u5b9a"));
+    ASSERT_EQ(windowTitle(editorHwnd), dirtyTitle);
+    // Back to Japanese renders exactly the earlier image: no stale text and no lost state.
+    ASSERT_TRUE(snapshot(editorHwnd, L"language_follows_editor_ja2.png") == editorJapanese);
+    ASSERT_EQ(gallery.SelectedPaths().size(), size_t{1});
+
+    // The gallery draws no text of its own next to captures, so its own evidence is the empty state
+    // ("New capture"): an empty profile shows a button whose label is in the interface language.
+    gallery.HideAndRelease();
+    PumpMessages(30);
+    const std::filesystem::path emptyProfile = tmpDir / L"language_follows_empty";
+    std::error_code ec;
+    std::filesystem::create_directories(emptyProfile, ec);
+    pellic::SetStorageDirOverrideForTest(emptyProfile.wstring());
+    ASSERT_TRUE(gallery.Show(hInst, nullptr, galleryCb, false));
+    PumpMessages(60);
+    const std::vector<uint8_t> galleryJapanese =
+        snapshot(gallery.Handle(), L"language_follows_gallery_ja.png");
+    clickLanguageSegment(2);  // English again: the open empty gallery redraws in place
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::English);
+    const std::vector<uint8_t> galleryEnglish =
+        snapshot(gallery.Handle(), L"language_follows_gallery_en.png");
+    ASSERT_TRUE(galleryEnglish != galleryJapanese);
+    clickLanguageSegment(1);  // and back
+    ASSERT_TRUE(lastSettings.language == pellic::UiLanguagePreference::Japanese);
+    ASSERT_TRUE(snapshot(gallery.Handle(), L"language_follows_gallery_ja2.png") == galleryJapanese);
+    pellic::SetStorageDirOverrideForTest(tmpDir.wstring());
+
+    settingsWnd.CloseAndRelease();
+    editor.CloseAndRelease();
+    gallery.HideAndRelease();
+    PumpMessages(30);
+    ASSERT_TRUE(!settingsWnd.IsOpen() && !editor.IsOpen() && !gallery.IsVisible());
+    pellic::ApplyUiLanguagePreference(pellic::UiLanguagePreference::Auto);
     ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
 }
 
@@ -3840,8 +4071,14 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
     };
 
     // Settings card: 500 DIP client, 16 DIP outer pad, 16 DIP card pad, 44 DIP toggle and 52 DIP pill
-    // on the right; 4x42 DIP segmented track for the auto-hide row; 150 DIP hotkey field plus a 24 DIP
-    // reset button for the hotkey rows; seven 22 DIP swatches for the guide colour row.
+    // on the right; 4x42 DIP segmented track for the auto-hide row and 3x58 DIP for the language row;
+    // 150 DIP hotkey field plus a 24 DIP reset button for the hotkey rows; seven 22 DIP swatches for
+    // the guide colour row.
+    constexpr float languageItemWidth = pellic::settings_layout::kLanguageSegmentWidthDip;
+    constexpr float languageTrackWidth =
+        2.0f * pellic::settings_layout::kLanguageSegmentInsetDip +
+        pellic::settings_layout::kLanguageSegmentCount * languageItemWidth +
+        (pellic::settings_layout::kLanguageSegmentCount - 1) * pellic::settings_layout::kLanguageSegmentGapDip;
     const FitCheck checks[] = {
         {pellic::UiTextId::SettingsGalleryAutoShow, 382.0f, 13, FW_MEDIUM},
         {pellic::UiTextId::SettingsGalleryAutoHide, 228.0f, 13, FW_MEDIUM},
@@ -3855,6 +4092,9 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
         {pellic::UiTextId::SettingsAutoHide7s, 36.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsAutoHide10s, 36.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsAutoHideOff, 36.0f, 12, FW_MEDIUM},
+        // Language row: the label keeps the space left of the track, each item its own width.
+        {pellic::UiTextId::SettingsLanguage, 468.0f - languageTrackWidth - 42.0f, 13, FW_MEDIUM},
+        {pellic::UiTextId::SettingsLanguageAuto, languageItemWidth - 6.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyPressKey, 140.0f, 11, FW_SEMIBOLD},
         {pellic::UiTextId::SettingsHotkeyDuplicate, 140.0f, 11, FW_SEMIBOLD},
         {pellic::UiTextId::SettingsHotkeyUnavailable, 140.0f, 11, FW_SEMIBOLD},
@@ -3893,6 +4133,19 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
             const float measured =
                 MeasureTextPx(dc.get(), elevatedLabel.c_str(), scale, 13, FW_MEDIUM);
             ASSERT_TRUE(measured <= (320.0f - (pillDip - 52.0f)) * scale);
+        }
+
+        // The two language names are written in their own language in both interface languages, so
+        // they are measured here rather than looked up in the table.
+        for (const wchar_t* languageName : {L"\u65e5\u672c\u8a9e", L"English"}) {
+            for (const float scale : {1.0f, 1.5f, 2.0f}) {
+                const float measured = MeasureTextPx(dc.get(), languageName, scale, 12, FW_MEDIUM);
+                if (measured > (languageItemWidth - 6.0f) * scale) {
+                    std::printf("  overflow: language name at scale %.2f: %.1f > %.1f\\n", scale,
+                                measured, (languageItemWidth - 6.0f) * scale);
+                }
+                ASSERT_TRUE(measured <= (languageItemWidth - 6.0f) * scale);
+            }
         }
 
         for (const FitCheck& check : checks) {
@@ -3947,6 +4200,8 @@ int main() {
         TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir, language);
         TestSettingsWindowLiveE2E(hInst, screenshotsDir, language);
     }
+    // A live language change with a gallery and an editor already open.
+    TestLanguageFollowsOpenWindows(hInst, SeedTestJpegs(tmpDir), tmpDir);
     TestUiTextFitsItsControls(hInst);
     TestGalleryThumbnailLoadTiming(hInst, tmpDir);
     TestGalleryHideWithPosterInFlight(hInst, tmpDir);

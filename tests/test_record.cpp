@@ -5,6 +5,8 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -172,6 +174,14 @@ void TestRecorderProcess() {
     args.autoStart = true;
     args.autoStopMs = 1500;
     std::filesystem::create_directories(args.storageDir);
+    // The bar and its menus follow the interface language chosen in settings.ini, which the child
+    // reads itself (portable mode and the packaged app included). English here, so the language and
+    // the text lookup are both visible in the child's own log line.
+    {
+        std::ofstream settingsFile(args.settingsPath, std::ios::binary | std::ios::trunc);
+        Check(settingsFile.is_open(), "settings.ini for the recorder child was written");
+        settingsFile << "language=en\r\n";
+    }
 
     std::wstring cmd = L"\"" + pellic.wstring() + L"\" " + pellic::kRecordSessionSwitch + pellic::SerializeRecordArgs(args);
     STARTUPINFOW si{};
@@ -192,6 +202,22 @@ void TestRecorderProcess() {
     ::CloseHandle(pi.hProcess);
     Check(wait == WAIT_OBJECT_0, "recorder process exits by itself");
     Check(code == 0, "recorder process reports a saved clip");
+
+    // The child resolved the language from that settings.ini before its first text lookup, and the
+    // recording bar's own lookup returned the English wording (tests/test_core.cpp covers the table
+    // in both languages; this line is the child's evidence).
+    {
+        std::string logText;
+        if (std::ifstream logFile(root / L"storage" / L"logs" / L"pellic.log", std::ios::binary);
+            logFile.is_open()) {
+            logText.assign(
+                std::istreambuf_iterator<char>(logFile), std::istreambuf_iterator<char>());
+        }
+        Check(logText.find("language=en") != std::string::npos, "recorder child logs language=en");
+        Check(
+            logText.find("source label=Source") != std::string::npos,
+            "recorder child looks its text up in English");
+    }
 
     std::wstring clip;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root / L"storage")) {
