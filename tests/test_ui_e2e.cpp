@@ -1020,10 +1020,11 @@ void TestElementSnapE2E(HINSTANCE hInst) {
 
     // Deferred reveal: with the real cursor still on the large pane as the first probe
     // point and no mouse movement at all after Start, the overlay window must stay
-    // hidden until the first applied answer or the 150 ms reveal cap. An answer
-    // inside the cap reveals directly with the pane; on a cold helper the cap
-    // reveals the window level first (never immediately at Start) and the pane
-    // refines in when the answer lands. Observed through WM_PRINTCLIENT frames:
+    // hidden until the first applied answer, the ~400 ms interim fallback, or the
+    // 500 ms reveal cap (the safety net behind the interim). An answer inside the cap
+    // reveals directly with the pane as the first frame; on a slow helper the interim
+    // (then the cap) reveals first (never immediately at Start) and the pane refines
+    // in when the answer lands. Observed through WM_PRINTCLIENT frames:
     // the accent border at the pane's top edge vs the window's top edge.
     {
         HWND coverFirst = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
@@ -1131,9 +1132,10 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(firstVisibleMs >= 0);
         ASSERT_TRUE(firstPaneMs >= 0);
         // No immediate window-level flash at Start: a window accent that
-        // precedes the pane accent is only the 150 ms cap reveal, and the
-        // pane accent follows once the answer (or the interim) lands. An
-        // answer inside the cap reveals the pane directly as the first frame.
+        // precedes the pane accent is only the interim/cap reveal before the
+        // real answer lands. An answer inside the cap reveals the pane
+        // directly as the first frame (proven deterministically by the
+        // reply-250 block below).
         ASSERT_TRUE(firstWinMs < 0 || firstWinMs > firstPaneMs || firstVisibleMs >= 100);
         ASSERT_TRUE(firstPaneMs >= firstVisibleMs);
         ASSERT_TRUE(NearRect(overlayFirst.HoverRect(), paneRect));
@@ -1229,8 +1231,10 @@ void TestElementSnapE2E(HINSTANCE hInst) {
 
     // Cancel and cap while hidden, against the fake helper in sleep mode (never
     // replies): Esc while hidden cancels cleanly (no stuck hidden window, probe
-    // stopped), and without Esc the 150 ms reveal cap shows the overlay at the logical
-    // window level instead of waiting for the helper's reply deadline.
+    // stopped), and without Esc the ~400 ms interim fallback reveals the overlay
+    // (the Win32 pane chain for this window), with the 500 ms reveal cap as the
+    // absolute safety net behind it -- never a wait for the helper's reply deadline,
+    // and a re-request while hidden must not restart that wait.
     {
         const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
         ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
@@ -1271,8 +1275,19 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             ASSERT_TRUE(ovCap != nullptr);
             ASSERT_TRUE(!::IsWindowVisible(ovCap));
             bool revealedCap = false;
+            bool movedCap = false;
             while (::GetTickCount64() - capT0 < 8000) {
                 PumpMessages(20);
+                // Re-request while hidden at ~300 ms (still on the pane): the wait
+                // must stay absolute from Start, so the reveal still lands at the
+                // ~500 ms cap (the superseded interim for the first point must not
+                // reveal early either), not 500 ms after this move.
+                if (!movedCap && ::GetTickCount64() - capT0 >= 300) {
+                    movedCap = true;
+                    const POINT movedPt{onPane.x + 20, onPane.y};
+                    ::SendMessageW(ovCap, WM_MOUSEMOVE, 0,
+                                   MAKELPARAM(movedPt.x - virtualRect.left, movedPt.y - virtualRect.top));
+                }
                 if (::IsWindowVisible(ovCap)) {
                     revealedCap = true;
                     break;
@@ -1281,8 +1296,9 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             const ULONGLONG capElapsed = ::GetTickCount64() - capT0;
             std::printf("  hidden cap reveal: elapsedMs=%llu\n", static_cast<unsigned long long>(capElapsed));
             ASSERT_TRUE(revealedCap);
-            ASSERT_TRUE(capElapsed >= 80 && capElapsed < 2000);
-            ASSERT_TRUE(NearRect(overlayCap.HoverRect(), winRect));
+            ASSERT_TRUE(movedCap);
+            ASSERT_TRUE(capElapsed >= 350 && capElapsed < 750);
+            ASSERT_TRUE(NearRect(overlayCap.HoverRect(), winRect) || NearRect(overlayCap.HoverRect(), paneRect));
             overlayCap.Cancel();
             PumpMessages(30);
             ASSERT_TRUE(finishedCap && !resultCap.accepted);
@@ -1292,11 +1308,13 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
     }
 
-    // Late answer after the reveal cap: the fake helper answers its first
+    // Late answer after the interim fallback: the fake helper answers its first
     // request after 600 ms with the window inset by 40 px. The overlay must
-    // reveal at the cap with the window level, then refine to the inset when
-    // the answer lands; the answer still starts the prefetch and its round
-    // trip sample is the real ~600 ms, not the interim's.
+    // reveal before the real answer lands (the ~400 ms interim shows the Win32
+    // pane chain for this window; the 500 ms cap is only the safety net behind
+    // it), then refine to the inset when the answer lands; the answer still
+    // starts the prefetch and its round trip sample is the real ~600 ms, not
+    // the interim's.
     {
         const RECT insetRect{winRect.left + 40, winRect.top + 40, winRect.right - 40, winRect.bottom - 40};
         const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
@@ -1313,13 +1331,14 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         }));
         HWND ovLate = overlayLate.Handle();
         ASSERT_TRUE(ovLate != nullptr);
-        bool sawWindowAtCap = false;
+        bool sawPreInsetFrame = false;
         bool sawInset = false;
         const ULONGLONG lateEnd = ::GetTickCount64() + 8000;
         while (::GetTickCount64() < lateEnd && !sawInset) {
             PumpMessages(15);
-            if (!sawWindowAtCap && ::IsWindowVisible(ovLate) && NearRect(overlayLate.HoverRect(), winRect)) {
-                sawWindowAtCap = true;
+            if (!sawPreInsetFrame && ::IsWindowVisible(ovLate) &&
+                (NearRect(overlayLate.HoverRect(), winRect) || NearRect(overlayLate.HoverRect(), paneRect))) {
+                sawPreInsetFrame = true;
             }
             if (NearRect(overlayLate.HoverRect(), insetRect)) {
                 sawInset = true;
@@ -1327,15 +1346,15 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         }
         {
             const RECT hov = overlayLate.HoverRect();
-            std::printf("  late answer: sawWindowAtCap=%d sawInset=%d finalHover=%ld,%ld %ldx%ld wantInset=%ld,%ld %ldx%ld\n",
-                        sawWindowAtCap ? 1 : 0, sawInset ? 1 : 0,
+            std::printf("  late answer: sawPreInsetFrame=%d sawInset=%d finalHover=%ld,%ld %ldx%ld wantInset=%ld,%ld %ldx%ld\n",
+                        sawPreInsetFrame ? 1 : 0, sawInset ? 1 : 0,
                         static_cast<long>(hov.left), static_cast<long>(hov.top),
                         static_cast<long>(hov.right - hov.left), static_cast<long>(hov.bottom - hov.top),
                         static_cast<long>(insetRect.left), static_cast<long>(insetRect.top),
                         static_cast<long>(insetRect.right - insetRect.left),
                         static_cast<long>(insetRect.bottom - insetRect.top));
         }
-        ASSERT_TRUE(sawWindowAtCap);
+        ASSERT_TRUE(sawPreInsetFrame);
         ASSERT_TRUE(sawInset);
         ASSERT_TRUE(overlayLate.HoverStatsForTest().prefetchRequested > 0);
         ASSERT_TRUE(!overlayLate.HoverStatsForTest().roundTripMs.empty());
@@ -1343,6 +1362,79 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         overlayLate.Cancel();
         PumpMessages(30);
         ASSERT_TRUE(finishedLate && !resultLate.accepted);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+
+    // Healthy 250 ms first reply: inside the 500 ms reveal cap (and before the
+    // 400 ms interim), so the first visible frame must already carry the
+    // resolved element (the inset), and the window level must never be shown
+    // first. With the old 150 ms cap this failed: the cap revealed the window
+    // level at ~150 ms and the inset only refined in at ~250 ms. A move while
+    // hidden (past the stale slack exchange, still inside the inset) re-requests
+    // latest-wins; it must neither restart the wait nor let the superseded
+    // answer reveal early at window level.
+    {
+        const RECT insetRect{winRect.left + 40, winRect.top + 40, winRect.right - 40, winRect.bottom - 40};
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"reply-250");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::CaptureOverlay overlay250;
+        overlay250.SetInitialCursorPointForTest(onPane);
+        bool finished250 = false;
+        pellic::CaptureResult result250{};
+        const ULONGLONG t250 = ::GetTickCount64();
+        ASSERT_TRUE(overlay250.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finished250 = true;
+            result250 = r;
+        }));
+        HWND ov250 = overlay250.Handle();
+        ASSERT_TRUE(ov250 != nullptr);
+        ASSERT_TRUE(!::IsWindowVisible(ov250) && !overlay250.IsRevealedForTest());
+        long long firstVisible250 = -1;
+        bool firstFrameInset = false;
+        bool sawWindow250 = false;
+        bool sawInset250 = false;
+        bool moved250 = false;
+        const ULONGLONG end250 = ::GetTickCount64() + 8000;
+        while (::GetTickCount64() < end250 && !sawInset250) {
+            PumpMessages(15);
+            const long long elapsed250 = static_cast<long long>(::GetTickCount64() - t250);
+            if (!moved250 && elapsed250 >= 100) {
+                moved250 = true;
+                const POINT movedPt{onPane.x + 20, onPane.y};
+                ::SendMessageW(ov250, WM_MOUSEMOVE, 0,
+                               MAKELPARAM(movedPt.x - virtualRect.left, movedPt.y - virtualRect.top));
+            }
+            if (::IsWindowVisible(ov250)) {
+                if (firstVisible250 < 0) {
+                    firstVisible250 = elapsed250;
+                    firstFrameInset = NearRect(overlay250.HoverRect(), insetRect);
+                }
+                if (NearRect(overlay250.HoverRect(), winRect)) {
+                    sawWindow250 = true;
+                }
+                if (NearRect(overlay250.HoverRect(), insetRect)) {
+                    sawInset250 = true;
+                }
+            }
+        }
+        {
+            const RECT hov250 = overlay250.HoverRect();
+            std::printf("  reply-250: firstVisible=%lld firstInset=%d sawWindow=%d sawInset=%d finalHover=%ld,%ld %ldx%ld\n",
+                        firstVisible250, firstFrameInset ? 1 : 0, sawWindow250 ? 1 : 0, sawInset250 ? 1 : 0,
+                        static_cast<long>(hov250.left), static_cast<long>(hov250.top),
+                        static_cast<long>(hov250.right - hov250.left),
+                        static_cast<long>(hov250.bottom - hov250.top));
+        }
+        ASSERT_TRUE(firstVisible250 >= 150);
+        ASSERT_TRUE(firstFrameInset);
+        ASSERT_TRUE(!sawWindow250);
+        ASSERT_TRUE(sawInset250);
+        overlay250.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished250 && !result250.accepted);
         ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
     }
@@ -2317,6 +2409,51 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
                                                                   virtualRect.bottom - virtualRect.top);
         ASSERT_TRUE(!desktop.Empty());
+        // Place both test windows fully inside the actual virtual screen. The fixed
+        // creation coordinates (B at x=1020) assumed a landscape virtual screen at
+        // least ~1900 px wide; on a portrait/narrow virtual screen (measured
+        // 1080x2244 here) B's pane point falls outside the virtual rect, the overlay
+        // clamps the hover point to the edge, the snapshot lookup misses there and
+        // the cross-window move takes the transition hold instead of the cache hit.
+        // Side by side when that fits, stacked when only the height allows it.
+        {
+            const int ax = virtualRect.left + 100;
+            const int ay = virtualRect.top + 60;
+            int bx = ax + 820;
+            int by = ay;
+            if (bx + 800 > virtualRect.right - 20) {
+                bx = ax;
+                by = ay + 580;
+            }
+            std::printf("  prefetch placement: virt=%ld,%ld %ldx%ld A=%d,%d B=%d,%d\n",
+                        static_cast<long>(virtualRect.left), static_cast<long>(virtualRect.top),
+                        static_cast<long>(virtualRect.right - virtualRect.left),
+                        static_cast<long>(virtualRect.bottom - virtualRect.top), ax, ay, bx, by);
+            ASSERT_TRUE(bx + 800 <= virtualRect.right - 20 && by + 560 <= virtualRect.bottom - 20);
+            ASSERT_TRUE(::SetWindowPos(winA, nullptr, ax, ay, 800, 560, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
+            ASSERT_TRUE(::SetWindowPos(winB, nullptr, bx, by, 800, 560, SWP_NOZORDER | SWP_NOACTIVATE) != FALSE);
+            ::GetWindowRect(winA, &rectA);
+            ::GetWindowRect(winB, &rectB);
+            // The button point below must follow the moved window.
+            RECT smallest{};
+            long long smallestArea = -1;
+            for (HWND c = ::GetWindow(winB, GW_CHILD); c; c = ::GetWindow(c, GW_HWNDNEXT)) {
+                RECT rc{};
+                if (::GetWindowRect(c, &rc) == FALSE) {
+                    continue;
+                }
+                const long long area = static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
+                if (smallestArea < 0 || area < smallestArea) {
+                    smallestArea = area;
+                    smallest = rc;
+                }
+            }
+            ASSERT_TRUE(smallestArea > 0 && ::PtInRect(&virtualRect, POINT{(smallest.left + smallest.right) / 2,
+                                                                            (smallest.top + smallest.bottom) / 2}) != FALSE);
+            buttonBRect = smallest;
+        }
+        const POINT ptBButtonPlaced{(buttonBRect.left + buttonBRect.right) / 2,
+                                    (buttonBRect.top + buttonBRect.bottom) / 2};
         // Large pane rects (children at +100,+100 size 600x360) and the pane-button points.
         RECT paneARect{}, paneBRect{};
         {
@@ -2446,6 +2583,48 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         // pane (prefetch cache hit, no hold -- HoverRect is empty during a hold).
         ::SendMessageW(ov, WM_MOUSEMOVE, 0,
                        MAKELPARAM(onPaneB.x - virtualRect.left, onPaneB.y - virtualRect.top));
+        {
+            const RECT hovB = overlay.HoverRect();
+            wchar_t clsB[128]{};
+            const HWND atB = ::WindowFromPoint(onPaneB);
+            if (atB) {
+                ::GetClassNameW(atB, clsB, static_cast<int>(std::size(clsB)));
+            }
+            std::printf("  cross-window sync move: hover=%ld,%ld %ldx%ld paneB=%ld,%ld %ldx%ld "
+                        "prefetchedB=%d complete=%d local=%d probeWaits=%d atPointClass=%ls atPointIsCoverB=%d "
+                        "atPointIsOverlay=%d winBVisible=%d\n",
+                        static_cast<long>(hovB.left), static_cast<long>(hovB.top),
+                        static_cast<long>(hovB.right - hovB.left), static_cast<long>(hovB.bottom - hovB.top),
+                        static_cast<long>(paneBRect.left), static_cast<long>(paneBRect.top),
+                        static_cast<long>(paneBRect.right - paneBRect.left),
+                        static_cast<long>(paneBRect.bottom - paneBRect.top),
+                        overlay.PrefetchedForTest(winB) ? 1 : 0, overlay.PrefetchedCompleteForTest(winB) ? 1 : 0,
+                        overlay.HoverStatsForTest().localResolutions, overlay.HoverStatsForTest().probeRequests,
+                        clsB, atB == coverB ? 1 : 0, atB == ov ? 1 : 0, ::IsWindowVisible(winB) ? 1 : 0);
+            std::printf("  cross-window state: held=%d awaiting=%d chainIsB=%d chainIsA=%d virt=%ld,%ld %ldx%ld ptB=%ld,%ld\n",
+                        overlay.HighlightHeldForTest() ? 1 : 0, overlay.AwaitingRevealForTest() ? 1 : 0,
+                        overlay.ChainHwndForTest() == winB ? 1 : 0, overlay.ChainHwndForTest() == winA ? 1 : 0,
+                        static_cast<long>(virtualRect.left), static_cast<long>(virtualRect.top),
+                        static_cast<long>(virtualRect.right - virtualRect.left),
+                        static_cast<long>(virtualRect.bottom - virtualRect.top),
+                        static_cast<long>(onPaneB.x), static_cast<long>(onPaneB.y));
+            if (const pellic::ElementSnapshot* snapB = overlay.PrefetchedSnapshotForTest(winB)) {
+                std::printf("  cachedB snapshot: entries=%d entryAtPane=%d anchorPath=%d\n",
+                            static_cast<int>(snapB->entries.size()), pellic::FindSnapshotEntryAt(*snapB, onPaneB),
+                            static_cast<int>(snapB->anchorPath.size()));
+                const int dumpN = (std::min)(static_cast<int>(snapB->entries.size()), 8);
+                for (int i = 0; i < dumpN; ++i) {
+                    const pellic::SnapshotEntry& e = snapB->entries[static_cast<size_t>(i)];
+                    std::printf("    entry[%d] %ld,%ld %ldx%ld kind=%d parent=%d frontier=%d\n", i,
+                                static_cast<long>(e.rect.left), static_cast<long>(e.rect.top),
+                                static_cast<long>(e.rect.right - e.rect.left),
+                                static_cast<long>(e.rect.bottom - e.rect.top), static_cast<int>(e.kind), e.parent,
+                                e.frontier ? 1 : 0);
+                }
+            } else {
+                std::printf("  cachedB snapshot: none\n");
+            }
+        }
         ASSERT_TRUE(NearRect(overlay.HoverRect(), paneBRect));
         PumpMessages(200);
         ::SendMessageW(ov, WM_MOUSEMOVE, 0,
@@ -2454,7 +2633,7 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         // Over B's small button (outside the pane) the default is B's whole window,
         // still resolved locally from the prefetched snapshot with no pumping.
         ::SendMessageW(ov, WM_MOUSEMOVE, 0,
-                       MAKELPARAM(ptBButton.x - virtualRect.left, ptBButton.y - virtualRect.top));
+                       MAKELPARAM(ptBButtonPlaced.x - virtualRect.left, ptBButtonPlaced.y - virtualRect.top));
         ASSERT_TRUE(NearRect(overlay.HoverRect(), rectB));
 
         ::DestroyWindow(coverA);

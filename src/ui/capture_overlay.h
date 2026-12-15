@@ -78,6 +78,10 @@ public:
     // True once the deferred first reveal has shown the overlay window (tests assert the
     // window stays hidden until the first applied probe answer).
     bool IsRevealedForTest() const noexcept { return revealed_; }
+    // Diagnostics for the cross-window prefetch test (why a sync move held or missed).
+    bool HighlightHeldForTest() const noexcept { return highlightHold_; }
+    bool AwaitingRevealForTest() const noexcept { return awaitingReveal_; }
+    HWND ChainHwndForTest() const noexcept { return chainHwnd_; }
     // True once the element-probe worker session exists (tests prove the off and
     // window-only levels never start one).
     bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
@@ -99,6 +103,11 @@ public:
         return true;
     }
     size_t PrefetchedWindowCountForTest() const noexcept { return prefetchCache_.WindowCount(); }
+    // The cached snapshot itself (tests dump its entries when a cache hit misses).
+    const ElementSnapshot* PrefetchedSnapshotForTest(HWND hwnd) const noexcept {
+        const PrefetchedWindowSnapshot* item = prefetchCache_.Find(hwnd);
+        return item != nullptr ? &item->snapshot : nullptr;
+    }
     // Per-capture hover/prefetch statistics (the numbers of the end-of-capture summary line).
     struct HoverStats {
         int localResolutions = 0;  // hover moves resolved locally (snapshot / prefetch cache)
