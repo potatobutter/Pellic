@@ -236,6 +236,32 @@ int DefaultLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel, i
     return static_cast<int>(chain.size()) - 1 - windowIdx;  // the window
 }
 
+bool DefaultFixedByPrefix(const RECT& window, const RECT& virtualRect, POINT pt,
+                          const std::vector<ElementRect>& rawPrefix, int minSizePx,
+                          bool includeSmallElements, bool unambiguous) {
+    if (!unambiguous) {
+        return false;
+    }
+    const ElementChain chain =
+        BuildElementChainLevels(window, rawPrefix, virtualRect, minSizePx, includeSmallElements);
+    if (chain.empty()) {
+        return false;
+    }
+    if (::PtInRect(&chain.front().rect, pt) == FALSE) {
+        return true;  // the default is the window; deeper levels clip inside it
+    }
+    if (chain.size() - 1 >= kMaxTotalElementLevelsBelowWindow) {
+        return true;  // the builder keeps nothing deeper
+    }
+    size_t largeBelowWindow = 0;
+    for (size_t i = 1; i < chain.size(); ++i) {
+        if (chain[i].mayBeDefault) {
+            ++largeBelowWindow;
+        }
+    }
+    return largeBelowWindow >= kMaxElementLevelsBelowWindow;
+}
+
 bool ElementBoundsToRect(double left, double top, double width, double height, RECT& out) {
     if (!(width > 0.0) || !(height > 0.0) || !std::isfinite(left) || !std::isfinite(top) ||
         !std::isfinite(width) || !std::isfinite(height) || std::fabs(left) > 1e7 || std::fabs(top) > 1e7 ||

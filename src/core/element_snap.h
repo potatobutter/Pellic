@@ -229,6 +229,22 @@ int DefaultLevelsUp(const ElementChain& chain, POINT pt);
 int DefaultLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel,
                     int minSizePx = kMinElementSizeDip);
 
+// True when the raw prefix (outer to inner, the levels a top-down descent has
+// already walked) already determines the default highlight, so no deeper level
+// can change it. The default is the innermost kept large region (at most
+// kMaxElementLevelsBelowWindow below the window), so it is fixed once the
+// built chain holds that many large region levels: a further large region is
+// skipped by the builder and a small region or control is never the default.
+// It is likewise fixed when the built chain already holds
+// kMaxTotalElementLevelsBelowWindow kept levels (the builder stops there), or
+// when pt is outside the window (every deeper level clips inside the window,
+// so the default stays the window). `unambiguous` must be false whenever any
+// level walked so far had more than one containing child: another branch
+// could still produce a different chain, so the prefix proves nothing then.
+bool DefaultFixedByPrefix(const RECT& window, const RECT& virtualRect, POINT pt,
+                          const std::vector<ElementRect>& rawPrefix, int minSizePx,
+                          bool includeSmallElements, bool unambiguous);
+
 // UI Automation reports physical pixels. Converts a (left, top, width, height) bounding box into a
 // RECT (rounded outward) and rejects non-positive or absurd sizes.
 bool ElementBoundsToRect(double left, double top, double width, double height, RECT& out);

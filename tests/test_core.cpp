@@ -3446,6 +3446,66 @@ void TestElementSnapLogic() {
 
     // The Win32 child fallback tolerates a bad window handle.
     ASSERT_TRUE(pellic::QueryWin32ChildChain(nullptr, POINT{0, 0}).empty());
+
+    // DefaultFixedByPrefix: three distinct large regions below the window fix
+    // the default (deeper large regions are skipped, controls/small levels are
+    // never the default), but only on an unambiguous path.
+    {
+        const RECT w{0, 0, 1000, 800};
+        const POINT pt{500, 400};
+        const std::vector<pellic::ElementRect> threeLarge = {
+            {{0, 80, 1000, 800}, pellic::ElementKind::Document},
+            {{50, 120, 950, 760}, pellic::ElementKind::Group},
+            {{100, 160, 900, 720}, pellic::ElementKind::Pane},
+        };
+        ASSERT_TRUE(pellic::DefaultFixedByPrefix(w, w, pt, threeLarge, 120, true, true));
+        ASSERT_TRUE(!pellic::DefaultFixedByPrefix(w, w, pt, threeLarge, 120, true, false));
+        // The complete chain's default is the prefix's third large level, even
+        // with a further large region and a control below it.
+        std::vector<pellic::ElementRect> deeper = threeLarge;
+        deeper.push_back({{150, 200, 850, 680}, pellic::ElementKind::Custom});
+        deeper.push_back({{400, 300, 600, 500}, pellic::ElementKind::Button});
+        const auto defRect = [&](const std::vector<pellic::ElementRect>& raw) {
+            const auto chain = pellic::BuildElementChainLevels(w, raw, w, 120, true);
+            return pellic::RectForLevelsUp(chain, pellic::DefaultLevelsUp(chain, pt));
+        };
+        const RECT third{100, 160, 900, 720};
+        ASSERT_TRUE(::EqualRect(&defRect(threeLarge), &third) != FALSE);
+        ASSERT_TRUE(::EqualRect(&defRect(deeper), &third) != FALSE);
+        // Fewer than three large levels: a deeper large region could still win.
+        const std::vector<pellic::ElementRect> twoLarge(threeLarge.begin(), threeLarge.begin() + 2);
+        ASSERT_TRUE(!pellic::DefaultFixedByPrefix(w, w, pt, twoLarge, 120, true, true));
+        // Equal-rectangle and near-duplicate wrappers are dropped by the
+        // builder, so they do not count toward the three.
+        const std::vector<pellic::ElementRect> wrappers = {
+            {{0, 80, 1000, 800}, pellic::ElementKind::Document},
+            {{0, 80, 1000, 800}, pellic::ElementKind::Pane},
+            {{2, 82, 998, 798}, pellic::ElementKind::Group},
+        };
+        ASSERT_TRUE(!pellic::DefaultFixedByPrefix(w, w, pt, wrappers, 120, true, true));
+        // A small region and a large control never count: still one large level.
+        const std::vector<pellic::ElementRect> smallAndControl = {
+            {{0, 80, 1000, 800}, pellic::ElementKind::Document},
+            {{450, 350, 550, 450}, pellic::ElementKind::Pane},
+            {{200, 200, 800, 600}, pellic::ElementKind::Button},
+        };
+        ASSERT_TRUE(!pellic::DefaultFixedByPrefix(w, w, pt, smallAndControl, 120, true, true));
+        // With small elements off the same three large levels still fix the
+        // default; two do not.
+        const std::vector<pellic::ElementRect> largeSmallLarge = {
+            {{0, 80, 1000, 800}, pellic::ElementKind::Document},
+            {{450, 350, 550, 450}, pellic::ElementKind::Pane},
+            {{50, 120, 950, 760}, pellic::ElementKind::Group},
+            {{100, 160, 900, 720}, pellic::ElementKind::Pane},
+        };
+        ASSERT_TRUE(pellic::DefaultFixedByPrefix(w, w, pt, largeSmallLarge, 120, false, true));
+        ASSERT_TRUE(!pellic::DefaultFixedByPrefix(
+            w, w, pt,
+            std::vector<pellic::ElementRect>(largeSmallLarge.begin(), largeSmallLarge.begin() + 3),
+            120, false, true));
+        // Outside the window the default is the window whatever follows.
+        ASSERT_TRUE(pellic::DefaultFixedByPrefix(w, w, POINT{1500, 400}, threeLarge, 120, true, true));
+    }
 }
 
 // ---- Lossless (PNG) saving: own block, kept separate for easy merging ----
