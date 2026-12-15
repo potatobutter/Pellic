@@ -1,4 +1,4 @@
-﻿#include "core/element_probe.h"
+#include "core/element_probe.h"
 #include "core/log.h"
 
 #include <objbase.h>
