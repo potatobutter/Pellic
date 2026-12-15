@@ -1277,11 +1277,16 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
     // Test-only injection: simulate a slow snapshot walk (the e2e interruption
     // test). Sleeps in slices so a queued real request still cuts it short.
     const long sleepMs = EnvMsOr(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_SLEEP_MS", 0, 5000);
-    for (long slept = 0; slept < sleepMs; slept += 5) {
-        if (abortPred && *abortPred && (*abortPred)()) {
-            break;
+    {
+        const auto sleepStart = std::chrono::steady_clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                     sleepStart)
+                   .count() < sleepMs) {
+            if (abortPred && *abortPred && (*abortPred)()) {
+                break;
+            }
+            ::Sleep(5);
         }
-        ::Sleep(5);
     }
     const auto now = std::chrono::steady_clock::now();
     const auto hardDeadline = queryDeadline + kSnapshotDeadlineSlack;
@@ -2885,9 +2890,14 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     bool firstAnswerLogged = false;
     bool snapshotLogged = false;
     // A real answer was delivered; its snapshot frame may follow. The idle
-    // drain keeps reading until it lands or this deadline passes (the helper
-    // sends no frame at all when it skips re-collection for an unchanged anchor).
-    std::chrono::steady_clock::time_point snapshotPendingUntil{};
+    // drain keeps reading until it lands (cleared on arrival, on helper close,
+    // or superseded by the next answer) -- a slow snapshot walk on a loaded
+    // machine can outlast any fixed drain deadline, and the frame must not
+    // wait for a later request to be demultiplexed. When the helper skips
+    // re-collection for an unchanged anchor it sends no frame; the drain then
+    // simply stays armed for the rest of the capture (30 ms slices, like the
+    // outstanding-prefetch drain).
+    bool snapshotPending = false;
 
     const auto ensureHelper = [&]() {
         if (!helperTried) {
@@ -2942,7 +2952,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         session.Close();
         reader.Reset(nullptr);
         framesOutstanding = false;
-        snapshotPendingUntil = {};
+        snapshotPending = false;
     };
     const auto deliver = [&](ElementProbeResult res) {
         HWND notify = nullptr;
@@ -2990,7 +3000,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     // never waits for it). The overlay only stores it; it never moves the
     // shown highlight.
     const auto deliverSnapshotFrame = [&](const HelperFrame& frame, POINT knownPt) {
-        snapshotPendingUntil = {};
+        snapshotPending = false;
         ElementProbeResult res;
         res.isSnapshotFrame = true;
         res.hwnd = frame.hwnd;
@@ -3155,7 +3165,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         }
         if (answered) {
             // The snapshot follows as its own frame; keep draining for it while idle.
-            snapshotPendingUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+            snapshotPending = true;
         }
         if (res.elements.empty()) {
             res.elements = QueryWin32ChildChain(req.hwnd, req.pt);
@@ -3264,11 +3274,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             // preempted) the wait is bounded so late frames drain even while idle;
             // real/prefetch requests still wake it immediately. Without outstanding
             // frames the worker sleeps until signalled (no idle polling).
-            const bool snapPending = snapshotPendingUntil.time_since_epoch().count() != 0 &&
-                                     std::chrono::steady_clock::now() < snapshotPendingUntil;
-            if (!snapPending) {
-                snapshotPendingUntil = {};
-            }
+            const bool snapPending = snapshotPending;
             if (framesOutstanding || snapPending) {
                 st->cv.wait_for(lock, std::chrono::milliseconds(30), [&] {
                     return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
