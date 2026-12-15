@@ -824,7 +824,7 @@ ChainCandidate MsaaParentChain(const MsaaHit& hit, POINT pt,
             locDelayMs = v > 0 ? (v > 5000 ? 5000 : v) : 0;
         }
     }
-    long long locMs = 0;
+    long long locUs = 0;
     int locCalls = 0;
     for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
         RECT rc{};
@@ -836,16 +836,16 @@ ChainCandidate MsaaParentChain(const MsaaHit& hit, POINT pt,
             ::Sleep(static_cast<DWORD>(locDelayMs));
         }
         curAcc->accLocation(&rc.left, &rc.top, &w, &h, child);
-        locMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+        locUs += std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - locStart)
                      .count();
         ++locCalls;
-        cand.rectMs = static_cast<uint32_t>(locMs);
+        cand.rectMs = static_cast<uint32_t>(locUs / 1000);
         cand.rectCalls = static_cast<uint32_t>(locCalls);
         // Slow-rectangle cutoff: once the average accLocation cost is over
         // the budget, abandon this chain instead of paying it per level.
         // The caller answers from the UIA descent instead.
-        if (locCalls >= kSlowRectMinCalls && locMs / locCalls > kSlowRectAvgMs) {
+        if (locCalls >= kSlowRectMinCalls && locUs / locCalls > kSlowRectAvgMs * 1000) {
             cand.slowRect = true;
             break;
         }

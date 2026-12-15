@@ -2019,6 +2019,155 @@ void TestLateSnapshotDoesNotMoveHighlight(HINSTANCE hInst) {
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 }
 
+// Slow accLocation provider: with PELLIC_ELEMENT_PROBE_ACCLOC_DELAY_MS every
+// MSAA rectangle query sleeps 40 ms in the helper. The first answer must not
+// scale as levels x delay: a Chromium-class window answers from the UIA
+// descent without any accLocation walk, and any other window abandons the
+// MSAA chain at the slow-rectangle cutoff (2 calls) and answers from the
+// descent. Asserted on the reported source and rectangle-call count, not on
+// absolute timing. A foreign topmost cover keeps the global point lookup
+// from answering instead (it would return the cover and fail its walk).
+void TestSlowRectFirstAnswer(HINSTANCE hInst, const wchar_t* className, const wchar_t* label) {
+    std::printf("Running TestSlowRectFirstAnswer (%ls)...\n", label);
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("slow-rect first answer");
+        return;
+    }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = className;
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, className, L"slow rect", WS_POPUP | WS_VISIBLE, 120, 80, 900, 600,
+                                 nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr);
+    HWND pane = ::CreateWindowExW(0, className, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360,
+                                  win, reinterpret_cast<HMENU>(2), hInst, nullptr);
+    ASSERT_TRUE(pane != nullptr);
+    HWND paneButton = ::CreateWindowExW(0, L"BUTTON", L"In", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                        480, 280, 100, 40, pane, reinterpret_cast<HMENU>(3), hInst, nullptr);
+    ASSERT_TRUE(paneButton != nullptr);
+    HWND msgWnd = ::CreateWindowExW(0, className, L"msg", WS_POPUP, -3000, -3000, 10, 10,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(msgWnd != nullptr);
+    RECT winRect{}, paneRect{}, paneButtonRect{};
+    ::GetWindowRect(win, &winRect);
+    ::GetWindowRect(pane, &paneRect);
+    ::GetWindowRect(paneButton, &paneButtonRect);
+    const POINT pt{(paneButtonRect.left + paneButtonRect.right) / 2,
+                   (paneButtonRect.top + paneButtonRect.bottom) / 2};
+    HWND cover = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, className, L"cover",
+                                   WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                   winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                   nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(cover != nullptr);
+    ::SetWindowPos(cover, HWND_TOPMOST, winRect.left, winRect.top,
+                   winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+    PumpMessages(50);
+
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_ACCLOC_DELAY_MS", L"40");
+    pellic::ElementProbe probe;
+    ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+    const ULONGLONG t0 = ::GetTickCount64();
+    probe.Request(win, pt);
+    pellic::ElementProbeResult answer;
+    bool found = false;
+    while (::GetTickCount64() - t0 < 8000) {
+        PumpMessages(10);
+        pellic::ElementProbeResult one;
+        if (!probe.TakeResult(one) || one.isSnapshotFrame || one.isInterim || one.isPrefetch) {
+            continue;
+        }
+        if (one.source == 0) {
+            continue;  // tray-side Win32 fallback (no helper answer yet)
+        }
+        answer = std::move(one);
+        found = true;
+        break;
+    }
+    const ULONGLONG elapsed = ::GetTickCount64() - t0;
+    std::printf("  slow-rect %ls: elapsedMs=%llu source=%u levels=%d rectCalls=%u rectMs=%u\n",
+                label, static_cast<unsigned long long>(elapsed), answer.source,
+                static_cast<int>(answer.elements.size()), answer.rectQueryCalls, answer.rectQueryMs);
+    probe.Stop();
+    ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_ACCLOC_DELAY_MS", nullptr);
+    ASSERT_TRUE(found);
+    // Source 3 = UIA descent. The old MSAA-first order answered source 1 here
+    // (Chromium) or paid levels x 40 ms of accLocation before settling.
+    ASSERT_TRUE(answer.source == 3);
+    ASSERT_TRUE(answer.rectQueryCalls <= 16);
+    bool hasPane = false;
+    bool hasButton = false;
+    for (const pellic::ElementRect& el : answer.elements) {
+        hasPane = hasPane || NearRect(el.rect, paneRect);
+        hasButton = hasButton || NearRect(el.rect, paneButtonRect);
+    }
+    ASSERT_TRUE(hasPane);
+    ASSERT_TRUE(hasButton);
+    ::DestroyWindow(cover);
+    ::DestroyWindow(msgWnd);
+    ::DestroyWindow(win);
+    PumpMessages(30);
+}
+
+// Reveal preparation: while the overlay is still hidden waiting for the first
+// answer, Start has already rendered the size pill (the GDI+ font path paid
+// while hidden), and injecting that answer reveals a visible window whose
+// first frame is the element level. Deterministic: pill state and hover
+// rectangle, no timing thresholds beyond a sanity bound on the inject call.
+void TestRevealPreparedFirstFrame(HINSTANCE hInst) {
+    std::printf("Running TestRevealPreparedFirstFrame...\n");
+    const RECT screenRect{0, 0, 800, 600};
+    const RECT contentRect{0, 60, 800, 600};
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+    ASSERT_TRUE(!desktop.Empty());
+    HWND appWin = ::CreateWindowExW(0, L"STATIC", L"reveal-prep-app", WS_POPUP, 0, 0, 800, 600,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(appWin != nullptr);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+    std::vector<pellic::WindowSnapRect> windows = {{appWin, screenRect}};
+    const POINT start{300, 300};
+    pellic::CaptureOverlay overlay;
+    overlay.SetInitialCursorPointForTest(start);
+    bool finished = false;
+    ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, windows,
+                              [&](pellic::CaptureResult) { finished = true; }));
+    HWND ov = overlay.Handle();
+    ASSERT_TRUE(ov != nullptr && overlay.AwaitingRevealForTest());
+    ASSERT_TRUE(!::IsWindowVisible(ov));
+    // Prepared while hidden, before any answer arrived.
+    ASSERT_TRUE(overlay.PillWarmedForTest());
+    pellic::ElementProbeResult answer;
+    answer.hwnd = appWin;
+    answer.point = start;
+    answer.source = 3;
+    answer.rectQueryCalls = 3;
+    answer.elements.push_back(pellic::ElementRect{contentRect, pellic::ElementKind::Document});
+    answer.elements.push_back(pellic::ElementRect{RECT{start.x - 20, start.y - 10, start.x + 20, start.y + 10},
+                                                  pellic::ElementKind::Text});
+    const ULONGLONG t0 = ::GetTickCount64();
+    ASSERT_TRUE(overlay.InjectProbeResultForTest(answer));
+    const ULONGLONG injectMs = ::GetTickCount64() - t0;
+    std::printf("  reveal-prep injectMs=%llu\n", static_cast<unsigned long long>(injectMs));
+    ASSERT_TRUE(injectMs < 2000);
+    ASSERT_TRUE(overlay.IsRevealedForTest());
+    ASSERT_TRUE(::IsWindowVisible(ov) != FALSE);
+    ASSERT_TRUE(overlay.FirstPaintDoneForTest());
+    // First visible frame is the element level (the content area), not the window.
+    const RECT hoverNow = overlay.HoverRect();
+    ASSERT_TRUE(::EqualRect(&hoverNow, &contentRect) != FALSE);
+    overlay.Cancel();
+    PumpMessages(30);
+    ASSERT_TRUE(finished && !overlay.IsActive());
+    ::DestroyWindow(appWin);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
 // Registration delay: with PELLIC_ELEMENT_PROBE_REG_DELAY_MS the helper's focus
 // registration blocks for 6 s (a hung provider). The first real answer for a
 // healthy window must still land well before that (the registration runs off
@@ -5210,6 +5359,9 @@ int main() {
     TestSnapshotBudgetKeepsEntries(hInst);
     TestSnapshotWalkInterruptedByRequest(hInst);
     TestLateSnapshotDoesNotMoveHighlight(hInst);
+    TestSlowRectFirstAnswer(hInst, L"Chrome_WidgetWin_1", L"chromium-class");
+    TestSlowRectFirstAnswer(hInst, L"Pellic_SlowRectTest", L"plain");
+    TestRevealPreparedFirstFrame(hInst);
     TestElementProbeRegistrationDelay(hInst);
     TestElementProbeHungProcess(hInst);
     TestElementPrefetchE2E(hInst);
