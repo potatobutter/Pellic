@@ -21,6 +21,9 @@
 //                   answer at once the same way
 //   slow-reply    like late-reply but the first request sleeps 1200 ms (past
 //                   the tray's 400 ms interim fallback, inside its deadline)
+//   reply-250     like late-reply but the first request sleeps 250 ms (a
+//                   healthy cold first reply: inside the 500 ms reveal cap,
+//                   past the old 150 ms cap)
 //   prefetch-hang  single-threaded legacy behaviour: the first window sleeps
 //                   30 s (a hung app): the tray's no-progress watchdog abandons
 //                   the batch wait, and a real request issued meanwhile hits the
@@ -420,7 +423,8 @@ int wmain() {
     }
     const bool sleepFirst = modeStr == L"sleep";
     const bool prefetchHang = modeStr == L"prefetch-hang";
-    const DWORD firstDelayMs = modeStr == L"late-reply" ? 600 : (modeStr == L"slow-reply" ? 1200 : 0);
+    const DWORD firstDelayMs =
+        modeStr == L"late-reply" ? 600 : (modeStr == L"slow-reply" ? 1200 : (modeStr == L"reply-250" ? 250 : 0));
     const bool insetReply = firstDelayMs > 0;
     bool slept = false;
     for (;;) {

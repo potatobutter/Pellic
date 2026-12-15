@@ -34,17 +34,22 @@ constexpr UINT_PTR kTimerHighlightHold = 2;
 constexpr UINT_PTR kTimerRevealCap = 3;
 constexpr UINT_PTR kTimerHiddenPoll = 4;
 // Bounded hidden wait for the first applied probe answer before the overlay is shown at
-// all. 150 ms: an answer inside the cap reveals directly with the resolved element
-// highlight; at the cap the overlay shows with the window-level highlight instead
-// (fully usable: drag, click, Esc) and refines to the element level when the answer
-// arrives. Cold first replies measured 319-838 ms on a healthy machine, and on a
-// machine whose UI Automation state stalls every helper the wait used to be the
-// full 3000 ms cap on every capture (then a 4 s helper timeout), so the cap is
-// deliberately short: a brief window-level first frame on slow cold starts is
-// better than a hidden overlay for seconds on a sick desktop. A late answer is
-// still applied after the cap (highlight hold / sticky targets included) and
-// still starts the prefetch exactly as an on-time answer does.
-constexpr UINT kRevealCapMs = 150;
+// all. 500 ms, as a safety net behind the interim fallback: healthy first answers take
+// about 95-300 ms on real machines (real app windows measured 94-204 ms), so an answer
+// inside the cap reveals directly with the resolved element highlight as the first
+// visible frame -- never a window-level frame before it. If no real answer has arrived
+// by about 400 ms, the probe worker's interim fallback (kInterimFallbackDelay in
+// element_probe.cpp) reveals the overlay instead. This cap timer therefore only fires
+// when that interim path cannot deliver (the helper cannot start or hangs before its
+// interim slice): at the cap the overlay shows with the logical window-level highlight
+// (fully usable: drag, click, Esc) and refines when an answer arrives. The deadline is
+// absolute from capture start (see PollCursorWhileHidden): a re-request while hidden
+// never restarts it, so nothing keeps the overlay hidden longer than about 550 ms.
+// The 319-838 ms "cold first replies" once quoted here came from a test window whose
+// owner thread sleeps between messages; real app windows answer far sooner. A late
+// answer is still applied after the cap (highlight hold / sticky targets included)
+// and still starts the prefetch exactly as an on-time answer does.
+constexpr UINT kRevealCapMs = 500;
 // While the overlay is hidden it receives no mouse messages, so the real cursor is
 // polled on a timer and the hover point re-resolved when the cursor physically moves.
 constexpr UINT kHiddenPollMs = 20;
@@ -1987,6 +1992,9 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     // outside the collected neighbourhood). On a local hit the helper
                     // skips re-collection and the confirming reply stays fast.
                     const bool snapHit = LocalSnapshotHit(snap->hwnd, screenPt);
+                    // Latest-wins re-request (also while hidden, via the poll timer):
+                    // this replaces the pending probe point but deliberately does NOT
+                    // re-arm the reveal cap -- its deadline stays absolute from Start.
                     lastRequestAtMs_ = NowMs();
                     if (!resolvedLocally) {
                         ++stats_.probeRequests;
@@ -2263,6 +2271,15 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return false;
     }
+    // A superseded interim must not reveal the overlay while hidden: the cursor moved
+    // (and a latest-wins re-request was issued for the new point) after this interim's
+    // request was sent, so the real answer for the current point is the one that may
+    // reveal first -- or the absolute 500 ms cap, if that answer is not on time either.
+    // An interim for the current request point still reveals at ~400 ms as before.
+    if (awaitingReveal_ && res.isInterim &&
+        (res.point.x != lastRequestPt_.x || res.point.y != lastRequestPt_.y)) {
+        return false;
+    }
     if (!res.isInterim && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
         res.point.y == lastRequestPt_.y && stats_.roundTripMs.size() < 4096) {
         stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
@@ -2513,6 +2530,14 @@ void CaptureOverlay::RevealOverlay(RevealReason reason) {
 void CaptureOverlay::PollCursorWhileHidden() {
     if (!awaitingReveal_ || !active_ || finishing_) {
         DisarmRevealTimers();
+        return;
+    }
+    // Absolute safety net behind the cap timer: the deadline is measured from capture
+    // start (startedAtMs_), never from the latest re-request, so a cursor move while
+    // hidden (which re-requests latest-wins in UpdateHoverAt) cannot restart the wait.
+    // This also bounds the hidden wait if the cap timer itself could not be armed.
+    if (startedAtMs_ != 0 && NowMs() - startedAtMs_ >= kRevealCapMs) {
+        RevealOverlay(RevealReason::CapTimer);
         return;
     }
     POINT pt{};
