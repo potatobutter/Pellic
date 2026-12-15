@@ -1430,7 +1430,8 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(sawInset);
         ASSERT_TRUE(overlayLate.HoverStatsForTest().prefetchRequested > 0);
         ASSERT_TRUE(!overlayLate.HoverStatsForTest().roundTripMs.empty());
-        ASSERT_TRUE(overlayLate.HoverStatsForTest().roundTripMs.front() >= 550);
+        ASSERT_TRUE(!overlayLate.HoverStatsForTest().roundTripMs.empty() &&
+                    overlayLate.HoverStatsForTest().roundTripMs.front() >= 550);
         overlayLate.Cancel();
         PumpMessages(30);
         ASSERT_TRUE(finishedLate && !resultLate.accepted);
@@ -1550,7 +1551,8 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(insetAtMs > paneAtMs);
         ASSERT_TRUE(overlaySlow.HoverStatsForTest().prefetchRequested > 0);
         ASSERT_TRUE(!overlaySlow.HoverStatsForTest().roundTripMs.empty());
-        ASSERT_TRUE(overlaySlow.HoverStatsForTest().roundTripMs.front() >= 1100);
+        ASSERT_TRUE(!overlaySlow.HoverStatsForTest().roundTripMs.empty() &&
+                    overlaySlow.HoverStatsForTest().roundTripMs.front() >= 1100);
         overlaySlow.Cancel();
         PumpMessages(30);
         ASSERT_TRUE(finishedSlow && !resultSlow.accepted);
@@ -1929,6 +1931,20 @@ void TestSnapshotBudgetKeepsEntries(HINSTANCE hInst) {
     ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_SNAPSHOT_BUDGET_MS", nullptr);
     ASSERT_TRUE(gotSnap);
     ASSERT_TRUE(snap.snapshot.entries.size() >= 2);
+    // With no budget left every nested container stays unexpanded: each listed region must
+    // say so, and a point inside one must not resolve to the region itself.
+    int unexpanded = 0;
+    for (size_t i = 1; i < snap.snapshot.entries.size(); ++i) {
+        const pellic::SnapshotEntry& e = snap.snapshot.entries[i];
+        if (!pellic::IsRegionElementKind(e.kind)) {
+            continue;
+        }
+        ++unexpanded;
+        ASSERT_TRUE(e.frontier);
+        const POINT inside{(e.rect.left + e.rect.right) / 2, (e.rect.top + e.rect.bottom) / 2};
+        ASSERT_TRUE(pellic::FindSnapshotEntryAt(snap.snapshot, inside) < 0);
+    }
+    ASSERT_TRUE(unexpanded > 0);
     DestroySnapshotTestWindow(w);
 }
 

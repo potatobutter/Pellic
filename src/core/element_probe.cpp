@@ -1223,6 +1223,9 @@ RECT SnapshotNeighbourhood(POINT pt, const RECT& anchorRect) {
 // window for prefetch), `capEntries` bounds the entry count, and `cancel` (prefetch
 // only) abandons the walk at the next deadline check when a real request pauses
 // prefetch (or the batch is aborted).
+// A container whose children were cut off (time, abort or entry cap) is flagged
+// frontier, as in the prefetch walk: the tray must treat a point inside it as
+// unresolved instead of taking the container for the innermost element.
 void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheRequest* cache,
                            IUIAutomationCondition* all, const RECT& anchorRect, const RECT& hood,
                            POINT pt, std::chrono::steady_clock::time_point deadline,
@@ -1235,8 +1238,12 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
             // The first FindAll always runs: it may itself consume the whole
             // budget, and its already-fetched array must not be thrown away.
             // Deeper levels stay deadline/abort bounded.
-            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries || cancelled() ||
+            if (depth >= kSnapshotMaxDepth) {
+                return;
+            }
+            if (entries.size() >= capEntries || cancelled() ||
                 (depth > 0 && std::chrono::steady_clock::now() >= deadline)) {
+                entries[static_cast<size_t>(parentIdx)].frontier = true;
                 return;
             }
             ComPtr<IUIAutomationElementArray> kids;
@@ -1259,6 +1266,7 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
                 // it fully even past the deadline so a slow FindAll still yields
                 // its nearest entries (only an abort stops the scan early).
                 if ((i & 15) == 0 && cancelled()) {
+                    entries[static_cast<size_t>(parentIdx)].frontier = true;
                     break;
                 }
                 ComPtr<IUIAutomationElement> kid;
@@ -1288,6 +1296,11 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
             });
             for (Hit& h : hits) {
                 if (entries.size() >= capEntries) {
+                    // Nearest first: only far children are missing. The anchor's own
+                    // listing stays usable; a point in a missing one simply misses.
+                    if (parentIdx > 0) {
+                        entries[static_cast<size_t>(parentIdx)].frontier = true;
+                    }
                     return;
                 }
                 const int idx = static_cast<int>(entries.size());
@@ -1311,8 +1324,12 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, cons
     const auto cancelled = [&] { return (cancel && cancel->load()) || (abortPred && *abortPred && (*abortPred)()); };
     const std::function<void(IAccessible*, int, int)> visit =
         [&](IAccessible* acc, int parentIdx, int depth) {
-            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries ||
-                std::chrono::steady_clock::now() >= deadline || cancelled()) {
+            if (depth >= kSnapshotMaxDepth) {
+                return;
+            }
+            if (entries.size() >= capEntries || std::chrono::steady_clock::now() >= deadline ||
+                cancelled()) {
+                entries[static_cast<size_t>(parentIdx)].frontier = true;
                 return;
             }
             long count = 0;
@@ -1333,6 +1350,7 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, cons
                 // Each accChild call is cross-process and can block for tens of ms on a
                 // slow provider; stop scanning at the deadline instead of after it.
                 if (std::chrono::steady_clock::now() >= deadline || cancelled()) {
+                    entries[static_cast<size_t>(parentIdx)].frontier = true;
                     break;
                 }
                 // get_accChild takes the child VARIANT (VT_I4 id) and returns the child
@@ -1401,6 +1419,11 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, cons
             });
             for (Hit& h : hits) {
                 if (entries.size() >= capEntries) {
+                    // Nearest first: only far children are missing. The anchor's own
+                    // listing stays usable; a point in a missing one simply misses.
+                    if (parentIdx > 0) {
+                        entries[static_cast<size_t>(parentIdx)].frontier = true;
+                    }
                     return;
                 }
                 const int idx = static_cast<int>(entries.size());

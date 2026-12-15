@@ -357,11 +357,12 @@ struct SnapshotEntry {
     RECT rect{};
     ElementKind kind = ElementKind::Unknown;
     int parent = -1;
-    // Prefetch walks only: this entry's children were not collected (the walk was paused,
-    // ran out of budget or entries before expanding it), so the real subtree below it is
+    // This entry's children were not (all) collected: the walk was paused, interrupted by a
+    // newer request, or ran out of budget or entries, so the real subtree below it is
     // unknown. A point whose resolution would depend on such an entry is a miss
-    // (FindSnapshotEntryAt returns -1), never a coarse rectangle. Always false for the
-    // answer's anchor snapshot and for entries that are final by design (controls, depth cap).
+    // (FindSnapshotEntryAt returns -1), never a coarse rectangle. Set by the prefetch walk
+    // and the answer's anchor snapshot alike; on entry 0 it means the anchor's own listing
+    // was cut short. False for entries that are final by design (controls, depth cap).
     bool frontier = false;
 };
 

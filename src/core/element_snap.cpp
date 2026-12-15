@@ -565,7 +565,9 @@ int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt) {
     int bestIdx = -1;
     int bestDepth = -1;
     long long bestArea = 0;
-    int deepestFrontier = -1;  // depth of the deepest unexpanded entry containing pt
+    // Depth of the deepest unexpanded entry containing pt (0 = the anchor's own listing
+    // was cut short).
+    int deepestFrontier = entries[0].frontier ? 0 : -1;
     for (int i = 1; i < static_cast<int>(entries.size()); ++i) {
         const SnapshotEntry& entry = entries[static_cast<size_t>(i)];
         if (!SnapshotEntryUsable(entry) || ::PtInRect(&entry.rect, pt) == FALSE) {

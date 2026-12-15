@@ -2468,8 +2468,10 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     chainHasDisplay_ = nextHasDisplay;
     // Remember this answer's anchor for matching its late snapshot frame.
     // Preliminary prefixes carry no snapshot frame of their own (the
-    // complete answer's does), so they must not move the anchor either.
-    if (!res.isInterim && !preliminary) {
+    // complete answer's does), so they must not move the anchor either. An
+    // interim answer does move it: a late snapshot of the answer before it
+    // describes another point.
+    if (!preliminary) {
         const int anchorIdx = SnapshotAnchorIndex(res.elements);
         if (anchorIdx >= 0 && anchorIdx < static_cast<int>(res.elements.size())) {
             lastAnswerAnchorRect_ = res.elements[static_cast<size_t>(anchorIdx)].rect;
