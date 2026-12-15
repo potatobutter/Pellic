@@ -57,6 +57,47 @@ constexpr uint32_t kWireReplyReal = 0;
 constexpr uint32_t kWireReplyPrefetch = 1;
 constexpr uint32_t kWireReplyPrefetchEnd = 2;
 constexpr uint32_t kWireReplyPrefetchPartial = 3;
+// Progress frame (header only, no chain/snapshot arrays): the tray records the
+// stage the helper reached so a timeout/cancel log line can name where it was
+// stuck. header.chainCount carries the stage id, header.snapshotCount the
+// elapsed milliseconds (since helper start for init stages, since the query
+// start for query stages), header.hwnd the query target (0 for init stages).
+constexpr uint32_t kWireReplyProgress = 4;
+enum WireStage : uint32_t {
+    kStageProcessCreated = 0,
+    kStageUiaCreated = 1,
+    kStageRegistrationPending = 2,
+    kStageRegistrationDone = 3,
+    kStageWindowLookup = 4,
+    kStagePointLookup = 5,
+    kStageParentWalk = 6,
+    kStageMsaa = 7,
+    kStageDescent = 8,
+    kStageSnapshotWalk = 9,
+    kStageMax = kStageSnapshotWalk,
+};
+const wchar_t* StageName(uint32_t stage) noexcept {
+    switch (stage) {
+    case kStageProcessCreated: return L"process created";
+    case kStageUiaCreated: return L"CUIAutomation created";
+    case kStageRegistrationPending: return L"registration pending";
+    case kStageRegistrationDone: return L"registration done";
+    case kStageWindowLookup: return L"window lookup";
+    case kStagePointLookup: return L"point lookup";
+    case kStageParentWalk: return L"parent walk";
+    case kStageMsaa: return L"MSAA";
+    case kStageDescent: return L"descent";
+    case kStageSnapshotWalk: return L"snapshot walk";
+    default: return L"no progress frame";
+    }
+}
+using ProgressFn = std::function<void(uint32_t stage)>;
+// Registration longer than this is logged once (INFO) tray-side when its done
+// frame arrives.
+constexpr uint32_t kRegistrationSlowMs = 500;
+// No real answer within this long after a request: deliver the Win32 child
+// fallback as an interim result (helper stays open) and keep waiting.
+constexpr auto kInterimFallbackDelay = std::chrono::milliseconds(400);
 constexpr int32_t kWireKindFrontier = 0x100;
 constexpr bool IsPrefetchSnapshotTag(uint32_t tag) noexcept {
     return tag == kWireReplyPrefetch || tag == kWireReplyPrefetchPartial;
@@ -395,14 +436,16 @@ struct ChainCandidate {
 // (one cross-process call per level, cached bounds / kind / offscreen / native handle).
 // Succeeds (possibly with an empty descendant list, when the point is on the window
 // itself) only when the walk reaches the target window. When the walk reaches another
-// top-level window instead (the covering overlay), *hitOtherWindow is set so the caller
-// can stop paying for the ElementFromPoint attempt on later points.
+// top-level window instead (the covering overlay) the walk fails.
 std::optional<ChainCandidate> ChainFromElementToTarget(
     IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
     IUIAutomationElement* root, HWND target, POINT pt, IUIAutomationElement* start,
-    std::chrono::steady_clock::time_point deadline, bool* hitOtherWindow = nullptr) {
+    std::chrono::steady_clock::time_point deadline, const ProgressFn* progress = nullptr) {
     if (!walker || !start) {
         return std::nullopt;
+    }
+    if (progress) {
+        (*progress)(kStageParentWalk);
     }
     ComPtr<IUIAutomationElement> cur;
     cur.p = start;
@@ -437,9 +480,6 @@ std::optional<ChainCandidate> ChainFromElementToTarget(
             if (nativeHandle == static_cast<void*>(target)) {
                 return reversed(std::move(innerFirst), std::move(innerFirstEls));
             }
-            if (hitOtherWindow) {
-                *hitOtherWindow = true;
-            }
             return std::nullopt;  // another top-level window (the capture overlay)
         }
         if (!offscreen && RectArea(rc) > 0 && ::PtInRect(&rc, pt)) {
@@ -458,23 +498,14 @@ std::optional<ChainCandidate> ChainFromElementToTarget(
     return std::nullopt;
 }
 
-// Cheap path: the innermost element at the point plus the parent walk above. Works only
-// when nothing covers the point; while the capture overlay covers it the walk reaches the
-// overlay window and fails fast (measured ~3-10 ms per point under a cover, so the caller
-// latches it off after the first such failure for the rest of the helper session).
-std::optional<ChainCandidate> QueryChainViaElementFromPoint(
-    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
-    IUIAutomationElement* root, HWND target, POINT pt,
-    std::chrono::steady_clock::time_point deadline, bool* hitOtherWindow = nullptr) {
-    if (!walker) {
-        return std::nullopt;
-    }
-    ComPtr<IUIAutomationElement> cur;
-    if (FAILED(uia->ElementFromPointBuildCache(pt, cache, cur.put())) || !cur) {
-        return std::nullopt;
-    }
-    return ChainFromElementToTarget(walker, cache, root, target, pt, cur.p, deadline, hitOtherWindow);
-}
+// Global point lookup, run on its own thread for the first query of a session
+// only (see PointLookupMain): ElementFromPoint hit-tests across the whole
+// desktop, so one non-pumping or suspended top-level window anywhere on the
+// desktop can stall it for seconds (measured ~2 s against a healthy target
+// with such a window alive, ~12 ms without). The anchored paths below are
+// what every later query (under the covering overlay, where the global lookup
+// can only fail) uses anyway, and they serve as the fallback when the point
+// lookup does not finish inside its grace.
 
 // ---- z-order-independent hit test (MSAA anchored on the target window) ----------------------
 // ElementFromPoint is global: under the topmost capture overlay it returns the overlay, never
@@ -696,7 +727,10 @@ void ConsiderMsaaChain(std::optional<ChainCandidate>& best, ChainCandidate cand)
 std::optional<ChainCandidate> QueryChainViaMsaa(
     IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
     IUIAutomationElement* root, HWND target, POINT pt,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline, const ProgressFn* progress = nullptr) {
+    if (progress) {
+        (*progress)(kStageMsaa);
+    }
     std::optional<ChainCandidate> best;
     const HWND anchors[2] = {DeepestChildHwnd(target, pt), target};
     for (int i = 0; i < 2; ++i) {
@@ -715,7 +749,7 @@ std::optional<ChainCandidate> QueryChainViaMsaa(
         }
         bool converted = false;
         if (SUCCEEDED(hr) && el && walker) {
-            if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline)) {
+            if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline, progress)) {
                 if (!chain->rects.empty()) {
                     ConsiderMsaaChain(best, std::move(*chain));
                     converted = true;
@@ -1051,6 +1085,15 @@ struct UiaQueryResult {
     bool snapshotCollected = false;
 };
 
+// First-query global point lookup result (thread defined below).
+struct PointLookupState {
+    std::atomic<bool> done{false};
+    std::atomic<bool> finished{false};
+    std::mutex mutex;
+    bool succeeded = false;
+    std::vector<ElementRect> rects;
+};
+
 ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationElement* root, HWND target,
                                 IUIAutomationCacheRequest* cache, IUIAutomationCondition* all, POINT pt,
                                 std::chrono::steady_clock::time_point queryDeadline) {
@@ -1102,25 +1145,19 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
 UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
                              IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
                              HWND target, POINT pt,
-                             std::chrono::steady_clock::time_point deadline, bool& pointPathUseless,
-                             const AnchorCacheKey* lastSent, bool forceSnapshot) {
+                             std::chrono::steady_clock::time_point deadline,
+                             const AnchorCacheKey* lastSent, bool forceSnapshot,
+                             const ProgressFn* progress = nullptr, PointLookupState* pointLookup = nullptr,
+                             std::chrono::steady_clock::time_point pointGraceDeadline =
+                                 std::chrono::steady_clock::time_point{}) {
+    if (progress) {
+        (*progress)(kStageWindowLookup);
+    }
     ComPtr<IUIAutomationElement> root;
     if (FAILED(uia->ElementFromHandle(target, root.put())) || !root) {
         return {};
     }
     std::optional<ChainCandidate> winner;
-    // The ElementFromPoint attempt only ever wins while nothing covers the point, which in
-    // production is at most the first query of a session (the overlay then covers every
-    // point). Measured under a cover it costs ~3-10 ms on every point and always fails, so
-    // latch it off after the first failure for the rest of the helper session.
-    if (!pointPathUseless) {
-        auto viaPoint = QueryChainViaElementFromPoint(uia, walker, cache, root.p, target, pt, deadline);
-        if (viaPoint) {
-            winner = std::move(*viaPoint);
-        } else {
-            pointPathUseless = true;
-        }
-    }
     if (!winner) {
         // Under a covering window (the capture overlay) ElementFromPoint always fails above.
         // The anchored MSAA hit test finds the innermost element inside the target regardless
@@ -1129,10 +1166,13 @@ UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cach
         // leaves in trees whose MSAA view is coarse (measured: Edge page content, Explorer
         // tab bar), while the descent alone stays shallow in trees it cannot trigger or
         // afford to walk (measured: Explorer nav tree items via MSAA, Win32 dialogs).
-        auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline);
+        auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline, progress);
         if (viaMsaa && !viaMsaa->rects.empty() && IsControlElementKind(viaMsaa->rects.back().kind)) {
             winner = std::move(*viaMsaa);
         } else {
+            if (progress) {
+                (*progress)(kStageDescent);
+            }
             DescentState st;
             st.cache = cache;
             st.all = all;
@@ -1159,6 +1199,23 @@ UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cach
             }
         }
     }
+    // First query only: the global point lookup (own thread) wins over the
+    // anchored paths when it succeeded with a non-empty chain, as it did when
+    // it ran synchronously first -- but only inside its grace. A lookup stuck
+    // on a hung desktop provider is abandoned here; its thread finishes alone.
+    if (pointLookup != nullptr) {
+        while (!pointLookup->done.load() && std::chrono::steady_clock::now() < pointGraceDeadline) {
+            ::Sleep(5);
+        }
+        if (pointLookup->done.load()) {
+            std::lock_guard<std::mutex> lock(pointLookup->mutex);
+            if (pointLookup->succeeded && !pointLookup->rects.empty()) {
+                ChainCandidate fromPoint;
+                fromPoint.rects = pointLookup->rects;
+                winner = std::move(fromPoint);
+            }
+        }
+    }
     UiaQueryResult result;
     if (winner) {
         result.chain = winner->rects;
@@ -1179,6 +1236,9 @@ UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cach
         result.snapshot = AnchorOnlySnapshot(winner ? &*winner : nullptr, target, pt);
         result.snapshotCollected = false;
     } else {
+        if (progress) {
+            (*progress)(kStageSnapshotWalk);
+        }
         result.snapshot =
             CollectSnapshot(winner ? &*winner : nullptr, root.p, target, cache, all, pt, deadline);
         result.snapshotCollected = true;
@@ -1259,6 +1319,14 @@ struct UiaSession {
 };
 
 void InitUiaSession(UiaSession& s) {
+    // Serialized: several helper threads (request loop, registration, point
+    // lookup, prefetch) create sessions concurrently, and concurrent first
+    // CUIAutomation creations in a fresh helper process intermittently fail
+    // (measured: the session came up unusable on roughly half of fresh
+    // helpers). The lock covers creation only (tens of ms), never queries or
+    // the registration call itself.
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
     s.comOk = SUCCEEDED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     if (!s.comOk ||
         FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
@@ -1283,17 +1351,15 @@ void InitUiaSession(UiaSession& s) {
     s.cache->AddProperty(UIA_IsOffscreenPropertyId);
     s.cache->AddProperty(UIA_ControlTypePropertyId);
     s.cache->AddProperty(UIA_NativeWindowHandlePropertyId);
-    // The parent-walk walker (a true condition traverses every element); a failed
-    // walker only disables the cheap ElementFromPoint path.
+    // The parent-walk walker (a true condition traverses every element).
     s.uia->CreateTreeWalker(s.all.p, s.walker.put());
-    if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
-        s.uia->AddFocusChangedEventHandler(nullptr, handler);
-        handler->Release();
-    }
+    // No focus-event registration here: it runs once per helper process on its
+    // own registration thread (see RegistrationMain), never on the path to the
+    // first answer. This session and the prefetch session serve queries only.
 }
 
-void ReleaseUiaSession(UiaSession& s) {
-    if (s.uia) {
+void ReleaseUiaSession(UiaSession& s, bool removeHandlers = false) {
+    if (removeHandlers && s.uia) {
         s.uia->RemoveAllEventHandlers();
     }
     s.walker.reset();
@@ -1352,7 +1418,122 @@ struct OutFrames {
                 WriteExact(out, snapWire.data(),
                            static_cast<DWORD>(snapWire.size() * sizeof(WireSnapshotElement))));
     }
+
+    // Header-only progress frame (see kWireReplyProgress). Best effort: a
+    // failed write only loses diagnostics.
+    void WriteProgress(uint32_t stage, uint32_t elapsedMs, HWND hwnd) {
+        if (!out) {
+            return;
+        }
+        WireReplyHeader header;
+        header.chainCount = stage;
+        header.snapshotCount = elapsedMs;
+        header.anchorIndex = -1;
+        header.reserved = kWireReplyProgress;
+        header.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        std::lock_guard<std::mutex> lock(mutex);
+        WriteExact(out, &header, sizeof(header));
+    }
 };
+
+// Focus-event registration, once per helper process on its own thread with its
+// own MTA apartment and its own CUIAutomation object: AddFocusChangedEventHandler
+// is synchronous and contacts providers across the desktop, so on a desktop with
+// a hung provider it can block for seconds. It must never delay real requests,
+// prefetch or helper exit. The no-op handler is the signal that makes Chromium
+// build its web accessibility tree; this thread keeps its session (and thus the
+// registration) alive until shutdown is signalled, then unregisters on its own
+// thread. If it is blocked inside the registration (or the unregister) at
+// shutdown, HelperLoop leaves instead of joining it (ExitProcess).
+struct RegistrationState {
+    std::atomic<bool> done{false};
+    std::atomic<bool> finished{false};
+    HANDLE wake = nullptr;  // manual-reset event, signalled at shutdown
+};
+
+void RegistrationMain(std::shared_ptr<OutFrames> frames, std::shared_ptr<RegistrationState> st) {
+    frames->WriteProgress(kStageRegistrationPending, 0, nullptr);
+    UiaSession session;
+    InitUiaSession(session);
+    if (!session.Usable()) {
+        st->finished.store(true);
+        return;
+    }
+    const auto regStart = std::chrono::steady_clock::now();
+    // Test-only injection (PELLIC_ELEMENT_PROBE_REG_DELAY_MS): simulates a
+    // registration that blocks for seconds. The e2e suite sets it to prove a
+    // slow registration cannot delay the first answer.
+    wchar_t delayBuf[16]{};
+    const DWORD delayLen = ::GetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_REG_DELAY_MS", delayBuf, 16);
+    if (delayLen > 0 && delayLen < 16) {
+        const long ms = std::wcstol(delayBuf, nullptr, 10);
+        if (ms > 0 && ms <= 30000) {
+            ::Sleep(static_cast<DWORD>(ms));
+        }
+    }
+    bool registered = false;
+    if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
+        registered = SUCCEEDED(session.uia->AddFocusChangedEventHandler(nullptr, handler));
+        handler->Release();
+    }
+    const auto elapsed = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - regStart).count());
+    if (registered) {
+        st->done.store(true);
+        frames->WriteProgress(kStageRegistrationDone, elapsed, nullptr);
+        // Stay alive holding the registration until shutdown.
+        if (st->wake) {
+            ::WaitForSingleObject(st->wake, INFINITE);
+        }
+    }
+    ReleaseUiaSession(session, registered);
+    st->finished.store(true);
+}
+
+// First-query global point lookup on its own thread/session (see the comment
+// at ChainFromElementToTarget): the request loop spawns it once per helper
+// session and waits only a bounded grace for its rectangle chain; the anchored
+// MSAA/descent answer stands if the lookup is still running then. The thread
+// waits (bounded, off the request path) for focus registration so Chromium's
+// tree is signalled before the global hit test, exactly as the old synchronous
+// ordering did. Only rectangles cross back; the snapshot walk stays on the
+// request thread's session (root fallback for a rectangle-only winner).
+void PointLookupMain(std::shared_ptr<PointLookupState> st, HWND target, POINT pt,
+                     std::shared_ptr<RegistrationState> reg, ProgressFn progress) {
+    for (int waited = 0; waited < 1000 && reg && !reg->done.load() && !reg->finished.load(); waited += 5) {
+        ::Sleep(5);
+    }
+    UiaSession session;
+    InitUiaSession(session);
+    if (!session.Usable()) {
+        st->done.store(true);
+        st->finished.store(true);
+        return;
+    }
+    std::optional<std::vector<ElementRect>> rects;
+    ComPtr<IUIAutomationElement> root;
+    if (SUCCEEDED(session.uia->ElementFromHandle(target, root.put())) && root) {
+        progress(kStagePointLookup);
+        ComPtr<IUIAutomationElement> cur;
+        if (SUCCEEDED(session.uia->ElementFromPointBuildCache(pt, session.cache.p, cur.put())) && cur) {
+            if (auto cand = ChainFromElementToTarget(session.walker ? session.walker.p : nullptr,
+                                                     session.cache.p, root.p, target, pt, cur.p,
+                                                     std::chrono::steady_clock::now() + kQueryBudget, &progress)) {
+                rects = cand->rects;
+            }
+        }
+    }
+    ReleaseUiaSession(session);
+    {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        st->succeeded = rects.has_value();
+        if (rects) {
+            st->rects = std::move(*rects);
+        }
+    }
+    st->done.store(true);
+    st->finished.store(true);
+}
 
 struct PrefetchJob {
     HWND hwnd = nullptr;
@@ -1698,13 +1879,32 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
 }
 
 void HelperLoop(HANDLE in, HANDLE out) {
-    UiaSession session;
-    InitUiaSession(session);
+    const auto helperStart = std::chrono::steady_clock::now();
     auto frames = std::make_shared<OutFrames>();
     frames->out = out;
+    frames->WriteProgress(kStageProcessCreated, 0, nullptr);
+    // Focus registration on its own thread, started now so healthy Chromium
+    // behaviour (the web accessibility tree building promptly) is unchanged,
+    // but never on the path to the first answer.
+    auto regState = std::make_shared<RegistrationState>();
+    regState->wake = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    try {
+        std::thread(RegistrationMain, frames, regState).detach();
+    } catch (...) {
+        regState->finished.store(true);
+    }
+    UiaSession session;
+    InitUiaSession(session);
+    frames->WriteProgress(
+        kStageUiaCreated,
+        static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - helperStart)
+                .count()),
+        nullptr);
     std::shared_ptr<PrefetchControl> prefetchCtrl;
     std::thread prefetchThread;
-    bool pointPathUseless = false;
+    bool firstRealQueryServed = false;
+    std::shared_ptr<PointLookupState> pointState;
     AnchorCacheKey lastSent;
     for (;;) {
         WireRequest req;
@@ -1755,12 +1955,65 @@ void HelperLoop(HANDLE in, HANDLE out) {
         }
         UiaQueryResult query;
         if (session.Usable()) {
+            const auto requestStart = std::chrono::steady_clock::now();
+            const HWND targetHwnd0 = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd));
+            ProgressFn progress0 = [&frames, requestStart, targetHwnd0](uint32_t stage) {
+                frames->WriteProgress(
+                    stage,
+                    static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now() - requestStart)
+                                              .count()),
+                    targetHwnd0);
+            };
+            // First query only: start the global point lookup on its own
+            // thread now (it waits for registration itself), so it runs
+            // concurrently with the registration grace and the anchored paths.
+            const bool usePointLookup = !firstRealQueryServed;
+            if (usePointLookup) {
+                pointState = std::make_shared<PointLookupState>();
+                try {
+                    std::thread(PointLookupMain, pointState, targetHwnd0, POINT{req.x, req.y}, regState,
+                                progress0)
+                        .detach();
+                } catch (...) {
+                    pointState->done.store(true);
+                    pointState->finished.store(true);
+                }
+            }
+            // First query of the session only: give the registration thread a
+            // short bounded grace to finish before querying. On a healthy
+            // desktop registration takes tens of ms and Chromium builds its
+            // web accessibility tree in response to it, so querying first
+            // would return an empty/shallow Chromium chain; waiting for the
+            // thread (bounded, never for its full duration) reproduces the old
+            // synchronous ordering when it is healthy, while a blocked
+            // registration delays the answer by at most the grace, never by
+            // the block. Later queries never wait.
+            if (!firstRealQueryServed) {
+                for (int waited = 0; waited < 120 && !regState->done.load() && !regState->finished.load();
+                     waited += 5) {
+                    ::Sleep(5);
+                }
+            }
+            firstRealQueryServed = true;
+            const auto queryStart = std::chrono::steady_clock::now();
+            const HWND targetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd));
+            ProgressFn progress = [&frames, queryStart, targetHwnd](uint32_t stage) {
+                frames->WriteProgress(
+                    stage,
+                    static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now() - queryStart)
+                                              .count()),
+                    targetHwnd);
+            };
             query = QueryUiaChain(session.uia.p, session.cache.p, session.all.p,
                                   session.walker ? session.walker.p : nullptr,
-                                  reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
+                                  targetHwnd,
                                   POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget,
-                                  pointPathUseless, lastSent.valid ? &lastSent : nullptr,
-                                  (req.reserved & kWireRequestWantSnapshot) != 0);
+                                  lastSent.valid ? &lastSent : nullptr,
+                                  (req.reserved & kWireRequestWantSnapshot) != 0, &progress,
+                                  usePointLookup ? pointState.get() : nullptr,
+                                  requestStart + std::chrono::milliseconds(180));
             if (query.anchorKey.valid) {
                 if (query.snapshotCollected) {
                     lastSent = query.anchorKey;
@@ -1797,6 +2050,26 @@ void HelperLoop(HANDLE in, HANDLE out) {
         prefetchThread.join();
     }
     ReleaseUiaSession(session);
+    // Registration thread: signal it to unregister on its own thread and give
+    // it a short bounded moment. A registration blocked inside the provider
+    // call must never delay exit: once the pipes are done (the prefetch
+    // terminator was written by the joined thread above), leave with
+    // ExitProcess instead of joining or unregistering on a blocked thread.
+    if (regState->wake) {
+        ::SetEvent(regState->wake);
+    }
+    for (int i = 0; i < 25; ++i) {
+        if (regState->finished.load() && (!pointState || pointState->finished.load())) {
+            break;
+        }
+        ::Sleep(10);
+    }
+    if (!regState->finished.load() || (pointState && !pointState->finished.load())) {
+        ::ExitProcess(0);
+    }
+    if (regState->wake) {
+        ::CloseHandle(regState->wake);
+    }
 }
 
 // ---- tray side: helper process session -------------------------------------------------------
@@ -1974,6 +2247,13 @@ struct ElementProbe::State {
     // dead/absent helper), so duplicate batch requests cannot queue behind a running one.
     std::atomic<bool> prefetchRequested{false};
     std::atomic<bool> stop{false};
+    // Helper progress tracking (updated by the worker as progress frames are
+    // demultiplexed; read by the timeout/cancel logs and Stop()).
+    std::atomic<bool> helperSpawned{false};
+    std::atomic<bool> regDone{false};
+    std::atomic<bool> progressSeen{false};
+    std::atomic<int> lastStage{-1};
+    std::atomic<long long> lastProgressElapsedMs{-1};
     bool done = false;
     HWND notify = nullptr;
     UINT resultMsg = 0;
@@ -1988,6 +2268,10 @@ struct HelperFrame {
     std::vector<ElementRect> elements;
     ElementSnapshot snapshot;
     int32_t anchorIndex = -1;
+    // Progress frames only: stage id + helper-reported elapsed ms.
+    bool isProgress = false;
+    uint32_t stage = 0;
+    uint32_t progressElapsedMs = 0;
 };
 
 // Buffered reader for the overlapped reply pipe. Frames arrive as a stream (a real
@@ -2050,6 +2334,21 @@ public:
         }
         WireReplyHeader header;
         std::memcpy(&header, buffer_.data(), sizeof(header));
+        if (header.reserved == kWireReplyProgress) {
+            // Header only: chainCount is the stage id, snapshotCount the elapsed ms.
+            if (header.chainCount > kStageMax) {
+                malformed = true;
+                return std::nullopt;
+            }
+            HelperFrame progress;
+            progress.tag = header.reserved;
+            progress.isProgress = true;
+            progress.stage = header.chainCount;
+            progress.progressElapsedMs = header.snapshotCount;
+            progress.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(header.hwnd));
+            buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(sizeof(WireReplyHeader)));
+            return progress;
+        }
         const size_t snapCap =
             IsPrefetchSnapshotTag(header.reserved) ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
         if (header.reserved > kWireReplyPrefetchPartial || header.chainCount > kMaxWireRects ||
@@ -2263,8 +2562,34 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 session = HelperSession{};
             } else {
                 reader.Reset(session.fromChild);
+                st->helperSpawned.store(true);
+                st->regDone.store(false);
+                st->progressSeen.store(false);
+                st->lastStage.store(static_cast<int>(kStageProcessCreated));
+                st->lastProgressElapsedMs.store(-1);
             }
         }
+    };
+    // Records one progress frame for the timeout/cancel logs. A registration
+    // that took over kRegistrationSlowMs is logged once (INFO) here.
+    const auto noteProgress = [&](const HelperFrame& frame) {
+        st->progressSeen.store(true);
+        st->lastStage.store(static_cast<int>(frame.stage));
+        st->lastProgressElapsedMs.store(static_cast<long long>(frame.progressElapsedMs));
+        if (frame.stage == kStageRegistrationDone) {
+            const bool wasDone = st->regDone.exchange(true);
+            if (!wasDone && frame.progressElapsedMs > kRegistrationSlowMs) {
+                LogInfo(L"probe", L"focus registration took " +
+                                      std::to_wstring(frame.progressElapsedMs) + L" ms");
+            }
+        }
+    };
+    const auto stageSummary = [&](long long requestElapsedMs) {
+        const int stage = st->lastStage.load();
+        const wchar_t* reg = st->regDone.load() ? L"done" : (st->progressSeen.load() ? L"pending" : L"unknown");
+        return std::wstring(L"stage=") + StageName(static_cast<uint32_t>(stage < 0 ? kStageMax + 1 : stage)) +
+               L", registration=" + reg + L", request=" + std::to_wstring(requestElapsedMs) +
+               L" ms, helper progress=" + std::to_wstring(st->lastProgressElapsedMs.load()) + L" ms";
     };
     const auto closeHelper = [&]() {
         session.Close();
@@ -2337,6 +2662,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         res.hwnd = req.hwnd;
         res.point = req.pt;
         bool answered = false;
+        bool requestSent = false;
+        auto requestStart = std::chrono::steady_clock::now();
         if (session.process) {
             WireRequest wire;
             wire.reserved = req.wantSnapshot ? kWireRequestWantSnapshot : 0;
@@ -2344,13 +2671,41 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             wire.x = req.pt.x;
             wire.y = req.pt.y;
             bool sent = WriteExact(session.toChild, &wire, sizeof(wire));
+            requestSent = sent;
+            requestStart = std::chrono::steady_clock::now();
             if (sent) {
-                const auto deadline = std::chrono::steady_clock::now() +
+                const auto deadline = requestStart +
                                       (session.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout);
+                const auto interimAt = requestStart + kInterimFallbackDelay;
+                bool interimDelivered = false;
                 while (!st->stop.load() && std::chrono::steady_clock::now() < deadline) {
+                    // Slice the wait at the interim point so the Win32 fallback
+                    // can be delivered on time without closing the helper.
+                    const auto sliceDeadline = (!interimDelivered && interimAt < deadline) ? interimAt : deadline;
                     HelperFrame frame;
-                    if (ReadNextFrame(reader, *st, deadline, frame) != FrameReadStatus::Frame) {
+                    const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
+                    if (status != FrameReadStatus::Frame) {
+                        if (status == FrameReadStatus::Timeout && !interimDelivered &&
+                            std::chrono::steady_clock::now() >= interimAt && !st->stop.load()) {
+                            // No real answer yet ~400 ms after the request:
+                            // deliver the Win32 fallback as an interim result
+                            // (helper stays open) and keep waiting for the
+                            // real answer until the normal deadline.
+                            ElementProbeResult interim;
+                            interim.hwnd = req.hwnd;
+                            interim.point = req.pt;
+                            interim.isInterim = true;
+                            interim.elements = QueryWin32ChildChain(req.hwnd, req.pt);
+                            interim.snapshot = BuildWin32Snapshot(req.hwnd, req.pt, interim.elements);
+                            deliver(std::move(interim));
+                            interimDelivered = true;
+                            continue;
+                        }
                         break;
+                    }
+                    if (frame.isProgress) {
+                        noteProgress(frame);
+                        continue;
                     }
                     if (IsPrefetchSnapshotTag(frame.tag)) {
                         deliverPrefetchFrame(frame);
@@ -2368,11 +2723,24 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 }
             }
             if (!answered && !st->stop.load()) {
-                LogWarning(L"probe", L"element helper gave no answer in time; using window snapping for this capture");
+                const long long elapsedMs = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                          requestStart)
+                        .count());
+                LogWarning(L"probe", L"element helper gave no answer in time; using window snapping for this capture (" +
+                                         stageSummary(elapsedMs) + L")");
                 closeHelper();  // hung, crashed or unreadable: Win32 children only from now on
             }
         }
         if (st->stop.load()) {
+            if (!answered && requestSent) {
+                const long long elapsedMs = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                          requestStart)
+                        .count());
+                LogInfo(L"probe", L"probe wait ended before a real answer (capture cancelled): " +
+                                      stageSummary(elapsedMs));
+            }
             return;
         }
         if (answered && res.snapshot.entries.size() < 2 && !res.snapshot.anchorPath.empty()) {
@@ -2473,7 +2841,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 continue;
             }
             lastProgress = std::chrono::steady_clock::now();
-            if (IsPrefetchSnapshotTag(frame.tag)) {
+            if (frame.isProgress) {
+                noteProgress(frame);
+            } else if (IsPrefetchSnapshotTag(frame.tag)) {
                 deliverPrefetchFrame(frame);
             } else if (frame.tag == kWireReplyPrefetchEnd) {
                 deliverEndFrame();
@@ -2537,7 +2907,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 }
                 closeHelper();
             } else if (status == FrameReadStatus::Frame) {
-                if (IsPrefetchSnapshotTag(frame.tag)) {
+                if (frame.isProgress) {
+                    noteProgress(frame);
+                } else if (IsPrefetchSnapshotTag(frame.tag)) {
                     deliverPrefetchFrame(frame);
                 } else if (frame.tag == kWireReplyPrefetchEnd) {
                     deliverEndFrame();
@@ -2697,6 +3069,13 @@ void ElementProbe::Stop() {
     // Short bounded wait so closing the overlay never stalls: the worker closes the helper's pipe (it exits) and finishes alone if
     // it is slower than this.
     st->cv.wait_for(lock, kStopWait, [&] { return st->done; });
+    lock.unlock();
+    if (st->helperSpawned.load() && !st->regDone.load()) {
+        const int stage = st->lastStage.load();
+        LogInfo(L"probe", L"focus registration had not finished when the capture ended (stage=" +
+                              std::wstring(StageName(static_cast<uint32_t>(stage < 0 ? kStageMax + 1 : stage))) +
+                              L")");
+    }
 }
 
 bool ElementProbe::IsRunning() const noexcept {

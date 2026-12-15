@@ -14,10 +14,12 @@ namespace pellic {
 //
 // The capture overlay is topmost while the user hovers, so IUIAutomation::ElementFromPoint would
 // return the overlay. The probe instead starts at the known target window (ElementFromHandle):
-// first the ElementFromPoint parent walk (works only when nothing covers the point), then a
-// z-order-independent MSAA hit test anchored on the target window (deepest Win32 child, then the
-// target itself) converted back to UI Automation, and finally the scoped descent through the
-// children that contain the point; the overlay's own process is never a target. Win32 child
+// on the first query of a session a global ElementFromPoint parent walk runs on its own
+// thread inside a bounded grace (works only when nothing covers the point, and can stall
+// for seconds on a desktop with a hung provider), then a z-order-independent MSAA hit test
+// anchored on the target window (deepest Win32 child, then the target itself) converted
+// back to UI Automation, and finally the scoped descent through the children that contain
+// the point; the overlay's own process is never a target. Win32 child
 // windows are the fallback when UI Automation is unavailable or yields nothing.
 //
 // UI Automation runs in a short-lived helper process (`Pellic.exe --element-probe`, spawned with the
@@ -42,6 +44,10 @@ struct ElementProbeResult {
     // arrive on the same message as real answers; the overlay caches them per HWND.
     bool isPrefetch = false;
     bool isPrefetchEnd = false;
+    // Interim Win32 fallback delivered while the helper's real answer is still
+    // pending (the helper stays open and the real answer follows when it
+    // lands). Not counted as the real first answer in the overlay statistics.
+    bool isInterim = false;
     // isPrefetch only: a cumulative partial snapshot of a window whose walk a real
     // request paused (entries not yet expanded are flagged frontier); a later partial
     // or the final snapshot of the same window replaces it.
