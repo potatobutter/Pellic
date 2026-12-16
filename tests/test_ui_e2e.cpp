@@ -1351,9 +1351,11 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             while (::GetTickCount64() - capT0 < 8000) {
                 PumpMessages(20);
                 // Re-request while hidden at ~300 ms (still on the pane): the wait
-                // must stay absolute from Start, so the reveal still lands at the
-                // ~500 ms cap (the superseded interim for the first point must not
-                // reveal early either), not 500 ms after this move.
+                // must stay absolute from Start (the superseded interim for the
+                // first point must not reveal early either), not 500 ms after
+                // this move. The sleeping helper is alive with the moved
+                // point's request outstanding, so the 500 ms cap extends once
+                // to the absolute 750 ms bound and the reveal lands there.
                 if (!movedCap && ::GetTickCount64() - capT0 >= 300) {
                     movedCap = true;
                     const POINT movedPt{onPane.x + 20, onPane.y};
@@ -1369,7 +1371,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             std::printf("  hidden cap reveal: elapsedMs=%llu\n", static_cast<unsigned long long>(capElapsed));
             ASSERT_TRUE(revealedCap);
             ASSERT_TRUE(movedCap);
-            ASSERT_TRUE(capElapsed >= 350 && capElapsed < 750);
+            ASSERT_TRUE(capElapsed >= 350 && capElapsed < 1100);
             ASSERT_TRUE(NearRect(overlayCap.HoverRect(), winRect) || NearRect(overlayCap.HoverRect(), paneRect));
             overlayCap.Cancel();
             PumpMessages(30);
@@ -2537,6 +2539,340 @@ void TestPreliminaryFirstFrame(HINSTANCE hInst) {
         ::DestroyWindow(appWin);
     }
     pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+}
+
+// Late helper (ready only ~350 ms after capture start) plus a slow deep
+// descent: the first visible frame must be the partial region-level answer,
+// revealed inside the extended cap, not the window level at 500 ms. The
+// cursor also moves within the pane (outside the queried leaf) while hidden;
+// the partial for the previous point stays usable because its deepest kept
+// region still contains the cursor. A bogus capture tick falls back to the
+// plain receipt-relative partial rule (direct probe request below).
+void TestLateHelperPartialFirstFrame(HINSTANCE hInst) {
+    std::printf("Running TestLateHelperPartialFirstFrame...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("late helper partial first frame");
+        return;
+    }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Chrome_WidgetWin_LatePartial";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    // Window -> large pane -> small panel (9 children, the blocking level)
+    // -> target button. Same shape as the partial scenario in
+    // TestDescentPreliminaryAnswers.
+    const auto buildWindow = [&](HWND& win, RECT& paneRectOut, POINT& targetPt) {
+        win = ::CreateWindowExW(0, wc.lpszClassName, L"late partial", WS_POPUP | WS_VISIBLE, 120, 80, 900,
+                                600, nullptr, nullptr, hInst, nullptr);
+        if (!win) {
+            return false;
+        }
+        HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 20, 20, 860, 560,
+                                      win, reinterpret_cast<HMENU>(21), hInst, nullptr);
+        HWND panel = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 200, 100,
+                                       pane, reinterpret_cast<HMENU>(22), hInst, nullptr);
+        HWND target = ::CreateWindowExW(0, L"BUTTON", L"Target", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 30,
+                                        30, 120, 40, panel, reinterpret_cast<HMENU>(100), hInst, nullptr);
+        if (!pane || !panel || !target) {
+            return false;
+        }
+        for (int i = 0; i < 8; ++i) {
+            ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 10 + i * 22, 75, 20,
+                              20, panel, reinterpret_cast<HMENU>(static_cast<INT_PTR>(200 + i)), hInst,
+                              nullptr);
+        }
+        ::GetWindowRect(pane, &paneRectOut);
+        RECT btn{};
+        ::GetWindowRect(target, &btn);
+        targetPt = POINT{(btn.left + btn.right) / 2, (btn.top + btn.bottom) / 2};
+        return true;
+    };
+    const RECT virtualRect{::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+                           ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                           ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    // Overlay scenario: helper ready late, descent blocked at the panel.
+    {
+        HWND win = nullptr;
+        RECT paneRect{};
+        POINT targetPt{};
+        ASSERT_TRUE(buildWindow(win, paneRect, targetPt));
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
+                                                                  virtualRect.bottom - virtualRect.top);
+        ASSERT_TRUE(!desktop.Empty());
+        RECT winRect{};
+        ::GetWindowRect(win, &winRect);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+        // 80 ms of process-start delay plus spawn/session init puts helper
+        // ready at roughly capture + 300-350 ms on this harness.
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", L"20");
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", L"3");
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(targetPt);
+        bool finished = false;
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, {{win, winRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest());
+        const POINT movedPt{paneRect.right - 100, paneRect.bottom - 60};
+        bool moved = false;
+        long long revealElapsed = -1;
+        while (::GetTickCount64() - t0 < 6000 && revealElapsed < 0) {
+            PumpMessages(10);
+            const long long elapsed = static_cast<long long>(::GetTickCount64() - t0);
+            if (!moved && elapsed >= 300) {
+                moved = true;
+                ::SendMessageW(overlay.Handle(), WM_MOUSEMOVE, 0,
+                               MAKELPARAM(movedPt.x - virtualRect.left, movedPt.y - virtualRect.top));
+            }
+            if (overlay.IsRevealedForTest()) {
+                revealElapsed = elapsed;
+            }
+        }
+        std::printf("  late-partial: revealElapsed=%lld kind=%d capExtended=%d prelimTick=%llu hoverNearPane=%d\n",
+                    revealElapsed, overlay.FirstFrameKindForTest(), overlay.CapExtendedForTest() ? 1 : 0,
+                    static_cast<unsigned long long>(overlay.PrelimSentTickForTest()),
+                    NearRect(overlay.HoverRect(), paneRect) ? 1 : 0);
+        ASSERT_TRUE(revealElapsed >= 0 && revealElapsed < 1500);
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 2);  // partial first frame
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+        ASSERT_TRUE(overlay.PrelimSentTickForTest() != 0);
+        overlay.Cancel();
+        PumpMessages(50);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", nullptr);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", nullptr);
+        ::DestroyWindow(win);
+        PumpMessages(30);
+    }
+    // Bogus capture tick (far in the future): the helper must fall back to
+    // the plain receipt-relative partial rule and still answer partial
+    // before the complete descent answer.
+    {
+        HWND win = nullptr;
+        RECT paneRect{};
+        POINT targetPt{};
+        ASSERT_TRUE(buildWindow(win, paneRect, targetPt));
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", L"60");
+        HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10, nullptr,
+                                        nullptr, hInst, nullptr);
+        ASSERT_TRUE(msgWnd != nullptr);
+        pellic::ElementProbe probe;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        const ULONGLONG t0 = ::GetTickCount64();
+        probe.Request(win, targetPt, false, true, ::GetTickCount64() + 60000, true);
+        bool gotPartial = false;
+        bool partialBeforeComplete = false;
+        while (::GetTickCount64() - t0 < 9000) {
+            PumpMessages(5);
+            pellic::ElementProbeResult one;
+            if (!probe.TakeResult(one)) {
+                continue;
+            }
+            if (one.isSnapshotFrame || one.isInterim || one.isPrefetch || one.isPrefetchEnd) {
+                continue;
+            }
+            if (one.isPartialAnswer) {
+                gotPartial = true;
+                continue;
+            }
+            if (one.isEarlyAnswer) {
+                continue;
+            }
+            if (one.source == 0) {
+                continue;
+            }
+            partialBeforeComplete = gotPartial;
+            break;  // complete answer
+        }
+        std::printf("  bogus-tick: partial=%d beforeComplete=%d\n", gotPartial ? 1 : 0,
+                    partialBeforeComplete ? 1 : 0);
+        ASSERT_TRUE(gotPartial);
+        ASSERT_TRUE(partialBeforeComplete);
+        probe.Stop();
+        ::DestroyWindow(msgWnd);
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", nullptr);
+        ::DestroyWindow(win);
+        PumpMessages(30);
+    }
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+// Reveal-cap extension and the interim rules, against the fake helper and
+// injected answers: a hung helper extends the cap to 750 ms and reveals the
+// window there; a helper that never starts keeps the 500 ms cap; a
+// region-level answer at ~600 ms reveals with the element inside the
+// extension; a window-level interim never reveals a hidden overlay while a
+// region-level interim still may.
+void TestRevealCapExtensionAndInterim(HINSTANCE hInst) {
+    std::printf("Running TestRevealCapExtensionAndInterim...\n");
+    const RECT screenRect{0, 0, 800, 600};
+    const RECT insetRect{40, 40, 760, 560};
+    const auto makeAppWin = [&](const wchar_t* title) {
+        return ::CreateWindowExW(0, L"STATIC", title, WS_POPUP, 0, 0, 800, 600, nullptr, nullptr, hInst,
+                                 nullptr);
+    };
+    const auto pumpTimersOnly = [&](DWORD durationMs) {
+        const ULONGLONG end = ::GetTickCount64() + durationMs;
+        MSG msg{};
+        while (::GetTickCount64() < end) {
+            while (::PeekMessageW(&msg, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+                ::DispatchMessageW(&msg);
+            }
+            ::Sleep(5);
+        }
+    };
+    // Injected interim answers: window-level does not reveal, region-level does.
+    {
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = makeAppWin(L"cap-interim-app");
+        ASSERT_TRUE(appWin != nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+        const POINT start{300, 300};
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(start);
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest());
+        pellic::ElementProbeResult interimWin;
+        interimWin.hwnd = appWin;
+        interimWin.point = start;
+        interimWin.isInterim = true;
+        interimWin.elements = {{screenRect, pellic::ElementKind::Pane}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(interimWin));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest() && !overlay.IsRevealedForTest());
+        pellic::ElementProbeResult interimRegion;
+        interimRegion.hwnd = appWin;
+        interimRegion.point = start;
+        interimRegion.isInterim = true;
+        interimRegion.elements = {{insetRect, pellic::ElementKind::Pane}};
+        ASSERT_TRUE(overlay.InjectProbeResultForTest(interimRegion));
+        ASSERT_TRUE(overlay.IsRevealedForTest());
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 4);  // interim
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), insetRect));
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+    // Hung helper (fake sleep mode): alive with the request outstanding, so
+    // the cap extends to 750 ms. The ~400 ms interim is window-level only
+    // (STATIC window, no Win32 children) and must not reveal early.
+    {
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = makeAppWin(L"cap-hung-app");
+        ASSERT_TRUE(appWin != nullptr);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"sleep");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(POINT{300, 300});
+        bool finished = false;
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        long long revealElapsed = -1;
+        while (::GetTickCount64() - t0 < 5000 && revealElapsed < 0) {
+            PumpMessages(10);
+            if (overlay.IsRevealedForTest()) {
+                revealElapsed = static_cast<long long>(::GetTickCount64() - t0);
+            }
+        }
+        std::printf("  cap-hung: revealElapsed=%lld kind=%d capExtended=%d\n", revealElapsed,
+                    overlay.FirstFrameKindForTest(), overlay.CapExtendedForTest() ? 1 : 0);
+        ASSERT_TRUE(revealElapsed >= 650 && revealElapsed < 1600);
+        ASSERT_TRUE(overlay.CapExtendedForTest());
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 5);  // cap
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), screenRect));
+        overlay.Cancel();
+        PumpMessages(200);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+    // Region-level answer inside the extension (fake late-reply, ~600 ms):
+    // the first frame is the inset element, revealed past the 500 ms cap.
+    {
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = makeAppWin(L"cap-late-app");
+        ASSERT_TRUE(appWin != nullptr);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"late-reply");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(POINT{300, 300});
+        bool finished = false;
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        long long revealElapsed = -1;
+        bool firstHoverInset = false;
+        while (::GetTickCount64() - t0 < 6000 && revealElapsed < 0) {
+            PumpMessages(10);
+            if (overlay.IsRevealedForTest()) {
+                revealElapsed = static_cast<long long>(::GetTickCount64() - t0);
+                firstHoverInset = NearRect(overlay.HoverRect(), insetRect);
+            }
+        }
+        std::printf("  cap-late-region: revealElapsed=%lld kind=%d capExtended=%d firstInset=%d\n",
+                    revealElapsed, overlay.FirstFrameKindForTest(),
+                    overlay.CapExtendedForTest() ? 1 : 0, firstHoverInset ? 1 : 0);
+        ASSERT_TRUE(revealElapsed >= 480 && revealElapsed < 1600);
+        ASSERT_TRUE(overlay.CapExtendedForTest());
+        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 3);  // complete
+        ASSERT_TRUE(firstHoverInset);
+        overlay.Cancel();
+        PumpMessages(50);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
+    // Helper never starts (missing exe): no extension, the 500 ms cap
+    // reveals the window. Fake clock + timer-only pumping keep the worker's
+    // queued Win32 fallback from revealing before the cap mark.
+    {
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
+        ASSERT_TRUE(!desktop.Empty());
+        HWND appWin = makeAppWin(L"cap-never-app");
+        ASSERT_TRUE(appWin != nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"no_such_probe_helper.exe").wstring());
+        ULONGLONG nowMs = ::GetTickCount64();
+        pellic::CaptureOverlay overlay;
+        overlay.SetClockForTest([&]() { return nowMs; });
+        overlay.SetInitialCursorPointForTest(POINT{300, 300});
+        bool finished = false;
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, screenRect, {{appWin, screenRect}},
+                                  [&](pellic::CaptureResult) { finished = true; }));
+        ASSERT_TRUE(overlay.AwaitingRevealForTest());
+        pumpTimersOnly(350);
+        ASSERT_TRUE(overlay.AwaitingRevealForTest() && !overlay.IsRevealedForTest());
+        nowMs += 501;
+        pumpTimersOnly(250);
+        std::printf("  cap-never: revealed=%d capExtended=%d\n", overlay.IsRevealedForTest() ? 1 : 0,
+                    overlay.CapExtendedForTest() ? 1 : 0);
+        ASSERT_TRUE(overlay.IsRevealedForTest());
+        ASSERT_TRUE(!overlay.CapExtendedForTest());
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), screenRect));
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !overlay.IsActive());
+        ::DestroyWindow(appWin);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    }
 }
 
 // Registration delay: with PELLIC_ELEMENT_PROBE_REG_DELAY_MS the helper's focus
@@ -5740,6 +6076,8 @@ int main() {
     TestSlowRectFirstAnswer(hInst, L"Pellic_SlowRectTest", L"plain");
     TestDescentPreliminaryAnswers(hInst);
     TestPreliminaryFirstFrame(hInst);
+    TestLateHelperPartialFirstFrame(hInst);
+    TestRevealCapExtensionAndInterim(hInst);
     TestRevealPreparedFirstFrame(hInst);
     TestElementProbeRegistrationDelay(hInst);
     TestElementProbeHungProcess(hInst);
