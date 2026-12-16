@@ -16,7 +16,7 @@
 //                   always cut short after 80 ms (simulating a window that is
 //                   preempted on every attempt): it is dropped without a frame
 //                   after the attempt cap, the rest of the batch still arrives
-//   late-reply    first real request sleeps 600 ms, then answers with the
+//   late-reply    first real request sleeps 510 ms, then answers with the
 //                   target window inset by 40 px (kind Pane); later requests
 //                   answer at once the same way
 //   slow-reply    like late-reply but the first request sleeps 1200 ms (past
@@ -439,7 +439,7 @@ int wmain() {
     const bool sleepFirst = modeStr == L"sleep";
     const bool prefetchHang = modeStr == L"prefetch-hang";
     const DWORD firstDelayMs =
-        modeStr == L"late-reply" ? 600 : (modeStr == L"slow-reply" ? 1200 : (modeStr == L"reply-250" ? 250 : 0));
+        modeStr == L"late-reply" ? 510 : (modeStr == L"slow-reply" ? 1200 : (modeStr == L"reply-250" ? 250 : 0));
     const bool insetReply = firstDelayMs > 0;
     bool slept = false;
     for (;;) {

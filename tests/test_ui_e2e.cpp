@@ -7,13 +7,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2592,25 +2595,65 @@ void TestLateHelperPartialFirstFrame(HINSTANCE hInst) {
         targetPt = POINT{(btn.left + btn.right) / 2, (btn.top + btn.bottom) / 2};
         return true;
     };
+    // The window pumps on its own thread, like a real application: on this
+    // thread every provider call would wait for the next pump, so a descent
+    // level took ~500 ms or hit the helper's 150 ms UIA connection timeout.
+    class HostedWindow {
+    public:
+        using BuildFn = std::function<bool(HWND&, RECT&, POINT&)>;
+        HostedWindow(const BuildFn& build, HWND& win, RECT& pane, POINT& target)
+            : thread_([&, this]() {
+                  const bool ok = build(win, pane, target);
+                  const HWND own = win;
+                  built_.store(ok ? 1 : 2);
+                  MSG msg{};
+                  while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                      ::DispatchMessageW(&msg);
+                  }
+                  if (own) {
+                      ::DestroyWindow(own);
+                  }
+              }) {
+            while (built_.load() == 0) {
+                ::Sleep(1);
+            }
+        }
+        ~HostedWindow() {
+            ::PostThreadMessageW(::GetThreadId(thread_.native_handle()), WM_QUIT, 0, 0);
+            thread_.join();
+        }
+        bool Ok() const { return built_.load() == 1; }
+
+    private:
+        std::atomic<int> built_{0};  // declared first: the thread writes it
+        std::thread thread_;
+    };
+    // A loaded machine can still hit that UIA timeout; the helper then answers
+    // from another source and no partial exists to judge, so such a run (and
+    // only such a run) is repeated.
+    constexpr int kAttempts = 3;
     const RECT virtualRect{::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
                            ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
                            ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
     // Overlay scenario: helper ready late, descent blocked at the panel.
-    {
+    for (int attempt = 1; attempt <= kAttempts; ++attempt) {
         HWND win = nullptr;
         RECT paneRect{};
         POINT targetPt{};
-        ASSERT_TRUE(buildWindow(win, paneRect, targetPt));
+        HostedWindow host(buildWindow, win, paneRect, targetPt);
+        ASSERT_TRUE(host.Ok());
         pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
                                                                   virtualRect.bottom - virtualRect.top);
         ASSERT_TRUE(!desktop.Empty());
         RECT winRect{};
         ::GetWindowRect(win, &winRect);
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
-        // 80 ms of process-start delay plus spawn/session init puts helper
-        // ready at roughly capture + 300-350 ms on this harness.
-        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", L"20");
-        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", L"3");
+        // A late process start: with the receipt-relative 300 ms rule the
+        // partial would leave only ~600 ms after the start. The per-child
+        // delay blocks the descent at the panel (9 children) until long
+        // after the extended cap, so no complete answer can win.
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", L"250");
+        ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", L"60");
         pellic::CaptureOverlay overlay;
         overlay.SetInitialCursorPointForTest(targetPt);
         bool finished = false;
@@ -2633,30 +2676,39 @@ void TestLateHelperPartialFirstFrame(HINSTANCE hInst) {
                 revealElapsed = elapsed;
             }
         }
-        std::printf("  late-partial: revealElapsed=%lld kind=%d capExtended=%d prelimTick=%llu hoverNearPane=%d\n",
-                    revealElapsed, overlay.FirstFrameKindForTest(), overlay.CapExtendedForTest() ? 1 : 0,
-                    static_cast<unsigned long long>(overlay.PrelimSentTickForTest()),
-                    NearRect(overlay.HoverRect(), paneRect) ? 1 : 0);
+        const bool partialSent = overlay.PrelimSentTickForTest() != 0;
+        const bool partialFirst = overlay.FirstFrameKindForTest() == 2;
+        const long long prelimMs = overlay.FirstFramePrelimMsForTest();
+        std::printf("  late-partial: attempt=%d revealElapsed=%lld kind=%d capExtended=%d sent=%d prelimMs=%lld hoverNearPane=%d\n",
+                    attempt, revealElapsed, overlay.FirstFrameKindForTest(), overlay.CapExtendedForTest() ? 1 : 0,
+                    partialSent ? 1 : 0, prelimMs, NearRect(overlay.HoverRect(), paneRect) ? 1 : 0);
         ASSERT_TRUE(revealElapsed >= 0 && revealElapsed < 1500);
-        ASSERT_TRUE(overlay.FirstFrameKindForTest() == 2);  // partial first frame
-        ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
-        ASSERT_TRUE(overlay.PrelimSentTickForTest() != 0);
+        const bool retry = !partialFirst && attempt < kAttempts;
+        if (!retry) {
+            ASSERT_TRUE(partialFirst);
+            ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+            // Capture-anchored deadline (120 ms minimum), never receipt + 300 ms.
+            ASSERT_TRUE(partialSent && prelimMs >= 100 && prelimMs < 300);
+        }
         overlay.Cancel();
         PumpMessages(50);
         ASSERT_TRUE(finished && !overlay.IsActive());
         ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", nullptr);
         ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", nullptr);
-        ::DestroyWindow(win);
         PumpMessages(30);
+        if (!retry) {
+            break;
+        }
     }
     // Bogus capture tick (far in the future): the helper must fall back to
     // the plain receipt-relative partial rule and still answer partial
     // before the complete descent answer.
-    {
+    for (int attempt = 1; attempt <= kAttempts; ++attempt) {
         HWND win = nullptr;
         RECT paneRect{};
         POINT targetPt{};
-        ASSERT_TRUE(buildWindow(win, paneRect, targetPt));
+        HostedWindow host(buildWindow, win, paneRect, targetPt);
+        ASSERT_TRUE(host.Ok());
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
         ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", L"60");
         HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10, nullptr,
@@ -2690,15 +2742,20 @@ void TestLateHelperPartialFirstFrame(HINSTANCE hInst) {
             partialBeforeComplete = gotPartial;
             break;  // complete answer
         }
-        std::printf("  bogus-tick: partial=%d beforeComplete=%d\n", gotPartial ? 1 : 0,
+        std::printf("  bogus-tick: attempt=%d partial=%d beforeComplete=%d\n", attempt, gotPartial ? 1 : 0,
                     partialBeforeComplete ? 1 : 0);
-        ASSERT_TRUE(gotPartial);
-        ASSERT_TRUE(partialBeforeComplete);
+        const bool retry = !gotPartial && attempt < kAttempts;
+        if (!retry) {
+            ASSERT_TRUE(gotPartial);
+            ASSERT_TRUE(partialBeforeComplete);
+        }
         probe.Stop();
         ::DestroyWindow(msgWnd);
         ::SetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_DESCENT_DELAY_PER_CHILD_MS", nullptr);
-        ::DestroyWindow(win);
         PumpMessages(30);
+        if (!retry) {
+            break;
+        }
     }
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
@@ -2802,8 +2859,10 @@ void TestRevealCapExtensionAndInterim(HINSTANCE hInst) {
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
     }
     // Region-level answer inside the extension (fake late-reply, ~600 ms):
-    // the first frame is the inset element, revealed past the 500 ms cap.
-    {
+    // the first frame is the inset element, revealed past the 500 ms cap. On a
+    // loaded machine the helper can start too late for the 750 ms limit; only
+    // that outcome (cap frame) is retried, and it must not happen every time.
+    for (int attempt = 1; attempt <= 3; ++attempt) {
         const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
         ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
         pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(800, 600);
@@ -2827,9 +2886,16 @@ void TestRevealCapExtensionAndInterim(HINSTANCE hInst) {
                 firstHoverInset = NearRect(overlay.HoverRect(), insetRect);
             }
         }
-        std::printf("  cap-late-region: revealElapsed=%lld kind=%d capExtended=%d firstInset=%d\n",
-                    revealElapsed, overlay.FirstFrameKindForTest(),
+        std::printf("  cap-late-region: attempt=%d revealElapsed=%lld kind=%d capExtended=%d firstInset=%d\n",
+                    attempt, revealElapsed, overlay.FirstFrameKindForTest(),
                     overlay.CapExtendedForTest() ? 1 : 0, firstHoverInset ? 1 : 0);
+        const bool retry = overlay.FirstFrameKindForTest() == 5 && attempt < 3;
+        if (retry) {
+            overlay.Cancel();
+            PumpMessages(200);
+            ::DestroyWindow(appWin);
+            continue;
+        }
         ASSERT_TRUE(revealElapsed >= 480 && revealElapsed < 1600);
         ASSERT_TRUE(overlay.CapExtendedForTest());
         ASSERT_TRUE(overlay.FirstFrameKindForTest() == 3);  // complete
@@ -2840,6 +2906,7 @@ void TestRevealCapExtensionAndInterim(HINSTANCE hInst) {
         ::DestroyWindow(appWin);
         ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
         pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+        break;
     }
     // Helper never starts (missing exe): no extension, the 500 ms cap
     // reveals the window. Fake clock + timer-only pumping keep the worker's

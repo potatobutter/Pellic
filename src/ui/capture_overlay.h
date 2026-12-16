@@ -127,6 +127,8 @@ public:
     // GetTickCount64 when the first preliminary (early/partial) frame was
     // sent by the helper, 0 when none arrived this capture.
     uint64_t PrelimSentTickForTest() const noexcept { return prelimSentTickMs_; }
+    // Helper-side ms from receiving the request to sending the first frame.
+    long long FirstFramePrelimMsForTest() const noexcept { return static_cast<long long>(firstFramePrelimMs_); }
     // Prefetch cache state (tests prove a window change resolves instantly from a
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }

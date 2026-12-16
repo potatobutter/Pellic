@@ -2483,7 +2483,7 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     // point is still in flight. The prefix is applied at the current cursor,
     // so its default level is recomputed for this point below.
     bool coversPrelimRegion = false;
-    if (preliminary) {
+    if (preliminary && awaitingReveal_) {
         for (size_t i = next.size(); i-- > 0;) {
             if (next[i].mayBeDefault) {
                 coversPrelimRegion = ::PtInRect(&next[i].rect, cursorScreenPt_) != FALSE;
@@ -2969,9 +2969,11 @@ bool CaptureOverlay::TryExtendRevealCap() {
         return false;
     }
     capExtended_ = true;
-    if (hwnd_ && revealTimerArmed_) {
-        const ULONGLONG remaining = kRevealCapExtendedMs - elapsedMs;
-        ::SetTimer(hwnd_, kTimerRevealCap, static_cast<UINT>(remaining > 0 ? remaining : 1), nullptr);
+    // The cap timer handler clears revealTimerArmed_ before it gets here, so
+    // re-arm regardless; the hidden poll enforces the bound if this fails.
+    if (hwnd_) {
+        revealTimerArmed_ = ::SetTimer(hwnd_, kTimerRevealCap,
+                                       static_cast<UINT>(kRevealCapExtendedMs - elapsedMs), nullptr) != 0;
     }
     return true;
 }
