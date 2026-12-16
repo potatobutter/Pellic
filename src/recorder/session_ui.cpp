@@ -29,6 +29,7 @@
 #include "recorder/encoder_enum.h"
 #include "recorder/media_probe.h"
 #include "recorder/recorder_engine.h"
+#include "recorder/record_watchdog.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -199,6 +200,11 @@ private:
     void ReportError(const std::wstring& text);
     RECT VirtualRect() const;
 
+    // Declared first, destroyed last: it also covers native destructor/thread joins
+    // while Session unwinds. No thread is killed inside a process that keeps running.
+    RecordWatchdog watchdog_{[](RecordDeadlineStage) {
+        ::TerminateProcess(::GetCurrentProcess(), kRecordExitTimedOut);
+    }};
     HINSTANCE hInst_;
     RecordSessionArgs args_;
     RecordOptions options_;
@@ -275,6 +281,7 @@ void Session::SaveOptions() const {
 }
 
 int Session::Run() {
+    watchdog_.Start();
     if (!args_.storageDir.empty()) {
         SetStorageDirOverrideForTest(args_.storageDir);
     }
@@ -315,6 +322,7 @@ int Session::Run() {
     });
 
     if (!CreateWindows()) {
+        watchdog_.Stop();
         if (encoderThread_.joinable()) {
             encoderThread_.join();
         }
@@ -325,6 +333,7 @@ int Session::Run() {
     escHook_ = ::SetWindowsHookExW(WH_KEYBOARD_LL, &Session::EscHookProc, hInst_, 0);
 
     ShowWindows();
+    watchdog_.Complete(); // Ready may remain open as long as the user needs.
     if (args_.autoStart) {
         ::PostMessageW(bar_, kMsgBegin, 0, 0);
     }
@@ -341,6 +350,7 @@ int Session::Run() {
     }
     s_active_ = nullptr;
     done_ = true;
+    watchdog_.Stop(); // includes outstanding encoder discovery on a cancelled session
     if (startThread_.joinable()) startThread_.join();
     if (stopThread_.joinable()) stopThread_.join();
     if (encoderThread_.joinable()) encoderThread_.join();
@@ -1284,7 +1294,8 @@ LRESULT Session::HandleBar(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_TIMER:
         if (wParam == kTimerClock) {
-            InvalidateBar();
+            if (phase_ == Phase::Recording && !engine_.IsRecording()) BeginStop();
+            else InvalidateBar();
         } else if (wParam == kTimerAutoStop) {
             ::KillTimer(hwnd, kTimerAutoStop);
             if (phase_ == Phase::Recording) {
@@ -1351,6 +1362,7 @@ void Session::BeginRecording() {
     if (phase_ != Phase::Ready) {
         return;
     }
+    if (!watchdog_.Start()) return;
     if (encoderThread_.joinable()) {
         encoderThread_.join();  // normally long finished
     }
@@ -1361,6 +1373,7 @@ void Session::BeginRecording() {
     cfg.options.fps = NormalizeRecordFps(options_.fps);
     if (options_.format != RecordFormat::Gif) {
         if (!ResolveSelectedEncoder(cfg.encoder)) {
+            watchdog_.Complete();
             ReportError(UiText(UiTextId::RecorderNoEncoder));
             if (args_.autoStart) {
                 Finish(kRecordExitFailed);
@@ -1369,6 +1382,7 @@ void Session::BeginRecording() {
         }
     }
     cfg.outputPath = GenerateNewVideoPath(RecordFormatExtension(options_.format));
+    cfg.watchdog = &watchdog_;
     SaveOptions();
 
     phase_ = Phase::Starting;
@@ -1428,6 +1442,7 @@ void Session::BeginStop() {
     if (phase_ != Phase::Recording) {
         return;
     }
+    watchdog_.Stop();
     phase_ = Phase::Stopping;
     ::KillTimer(bar_, kTimerClock);
     InvalidateBar();

@@ -67,6 +67,8 @@ Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; 
 | Record button, or the same shortcut again | Start / stop |
 | `Esc` | Cancel before recording starts |
 
+Recording startup and finalization each have a 30-second limit; a capture/encoder call that makes no progress for 15 seconds also ends the recording process as a failure. Unfinished media and its receipt remain under `Videos\Pellic\.pending` for manual recovery, outside the gallery. A static screen can be recorded normally.
+
 The shortcuts above are the defaults. Change them in the settings window.
 
 ### Gallery

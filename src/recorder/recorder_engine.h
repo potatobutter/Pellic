@@ -11,12 +11,15 @@
 
 namespace pellic {
 
+class RecordWatchdog;
+
 struct RecorderConfig {
     RECT region{};                  // virtual-screen pixels
     RecordOptions options;
     VideoEncoderInfo encoder;       // already resolved (ignored for GIF)
     std::wstring outputPath;        // full path; the extension matches options.format
     bool allowDuplication = true;   // false forces GDI capture
+    RecordWatchdog* watchdog = nullptr; // helper-owned; outlives all native worker cleanup
 };
 
 struct RecorderStats {
@@ -50,7 +53,8 @@ public:
 
     // Returns once recording runs (or failed to start, with `error` set).
     bool Start(const RecorderConfig& config, std::wstring* error);
-    // Stops, flushes and finalizes the file. Returns false (with `error`) when the output is unusable.
+    // Stops, flushes, joins native cleanup, then publishes. Returns false (with `error`)
+    // when the output is unusable or completion missed the helper's deadline.
     bool Stop(std::wstring* error);
 
     bool IsRecording() const noexcept;

@@ -2,6 +2,7 @@
 #include "core/editor_save.h"
 #include "recorder/audio_queue.h"
 #include "recorder/recording_output.h"
+#include "recorder/record_deadline.h"
 
 #include <filesystem>
 #include <fstream>
@@ -89,9 +90,48 @@ void RecordingPublication() {
     fs::remove_all(dir);
 }
 
+void RecordingDeadlines() {
+    using pellic::RecordDeadline;
+    using pellic::RecordDeadlineStage;
+    const pellic::RecordTimeouts limits{30, 15, 20};
+    RecordDeadline startup(limits);
+    CHECK(startup.Start(100));
+    CHECK(!startup.Start(101));
+    CHECK(!startup.Expired(129));
+    CHECK(startup.Expired(130));
+    CHECK(!startup.Running(130) && !startup.Complete(130));
+    CHECK(!startup.Stop(131)); // cancellation cannot revive an already expired startup
+
+    RecordDeadline steady(limits);
+    CHECK(steady.Start(0) && steady.Running(10));
+    for (uint64_t t = 11; t < 1000; ++t) CHECK(steady.Progress(t));
+    CHECK(!steady.Expired(1013) && steady.Expired(1014));
+    CHECK(!steady.Progress(1014) && !steady.Complete(1015));
+
+    RecordDeadline stop(limits);
+    CHECK(stop.Start(0) && stop.Running(1) && stop.Stop(5));
+    CHECK(stop.Stage() == RecordDeadlineStage::Stopping);
+    CHECK(stop.Progress(10)); // normal in-flight frame after a stop request
+    CHECK(stop.Stop(20));
+    CHECK(stop.Remaining(20) == 5); // progress/repeated stop never extends drain
+    CHECK(!stop.Complete(25)); // reject a late successful join before any publication
+
+    RecordDeadline complete(limits);
+    CHECK(complete.Start(0) && complete.Running(1) && complete.Stop(2));
+    CHECK(complete.Complete(21));
+    CHECK(!complete.Expired(1000000)); // no limit while the UI waits for the user
+    CHECK(complete.Start(1000000)); // a failed startup can be retried after clean completion
+    CHECK(complete.Stop(1000025));
+    CHECK(complete.Remaining(1000025) == 5); // cancellation keeps the startup cap
+
+    RecordDeadline cancelled(limits);
+    CHECK(cancelled.Stop(50)); // cancelled Ready must still bound discovery/destructors
+    CHECK(!cancelled.Expired(69) && cancelled.Expired(70));
+}
+
 int main() {
-    try { AudioBoundAndFailure(); EditorHistoryAndSave(); RecordingPublication(); }
+    try { AudioBoundAndFailure(); EditorHistoryAndSave(); RecordingPublication(); RecordingDeadlines(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    std::cout << "audio bounds/failure, editor history/save, publication/interrupt/collision passed\n";
+    std::cout << "audio bounds/failure, editor history/save, publication/interrupt/collision, recording deadlines passed\n";
     return 0;
 }

@@ -16,6 +16,7 @@
 #include "recorder/audio_capture.h"
 #include "recorder/audio_queue.h"
 #include "recorder/recording_output.h"
+#include "recorder/record_watchdog.h"
 #include "recorder/desktop_capture.h"
 #include "recorder/gif_writer.h"
 #include "recorder/mf_scope.h"
@@ -66,6 +67,7 @@ struct RecorderEngine::Impl {
     std::wstring finishError;
     std::wstring publishedPath;
     bool finishOk = false;
+    RecordingOutput output;
 
     std::mutex audioMutex;
     AudioQueue audioQueue;
@@ -101,7 +103,6 @@ void RecorderEngine::Impl::Run() {
         SignalReady(false, L"Media Foundation could not start");
         return;
     }
-    RecordingOutput output;
     std::wstring outputError;
     if (!output.Begin(config.outputPath, outputError)) {
         SignalReady(false, outputError);
@@ -223,6 +224,10 @@ void RecorderEngine::Impl::Run() {
     // frames are not "late". Audio recorded before this point is discarded.
     qpcStart = QpcNow();
     const LONGLONG audioOffset = (qpcStart - audioQpcStart) * 10000000LL / freq;
+    if (config.watchdog && !config.watchdog->Running()) {
+        SignalReady(false, L"recording startup deadline exceeded");
+        return;
+    }
     recording = true;
     SignalReady(true, {});
 
@@ -348,6 +353,12 @@ void RecorderEngine::Impl::Run() {
         }
         ++index;
 
+        if (config.watchdog && !config.watchdog->Progress()) {
+            failed = true;
+            failure = L"recording progress deadline exceeded";
+            break;
+        }
+
         if ((written & 31u) == 0) {
             std::lock_guard<std::mutex> lock(statsMutex);
             stats.framesWritten = written;
@@ -357,6 +368,7 @@ void RecorderEngine::Impl::Run() {
     }
 
     // ---- finish ----
+    if (config.watchdog) config.watchdog->Stop();
     audio.Stop();
     if (audioOverflow.load()) {
         failed = true;
@@ -383,11 +395,6 @@ void RecorderEngine::Impl::Run() {
             finished = false;
             failure = mp4->LastError();
         }
-    }
-
-    if (finished && written > 0) {
-        if (output.Publish(failure)) publishedPath = config.outputPath;
-        else finished = false;
     }
 
     {
@@ -446,6 +453,7 @@ bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
         s.worker.join();
         ::CloseHandle(s.stopEvent);
         s.stopEvent = nullptr;
+        if (s.config.watchdog) s.config.watchdog->Complete();
     }
     return ok;
 }
@@ -456,6 +464,7 @@ bool RecorderEngine::Stop(std::wstring* error) {
         return s.finishOk;
     }
     s.stopRequested = true;
+    if (s.config.watchdog) s.config.watchdog->Stop();
     if (s.stopEvent) {
         ::SetEvent(s.stopEvent);
     }
@@ -465,6 +474,17 @@ bool RecorderEngine::Stop(std::wstring* error) {
         s.stopEvent = nullptr;
     }
     std::lock_guard<std::mutex> lock(s.statsMutex);
+    // Join proves every native object (including COM/MF/capture destructors) returned.
+    // A late completion cannot publish after its deadline, even if the watchdog thread
+    // has not yet been scheduled. Native hangs therefore retain only the staged file.
+    if (s.config.watchdog && !s.config.watchdog->Complete()) {
+        s.finishOk = false;
+        s.finishError = L"recording stop deadline exceeded";
+    }
+    if (s.finishOk && s.publishedPath.empty()) {
+        s.finishOk = s.output.Publish(s.finishError);
+        if (s.finishOk) s.publishedPath = s.config.outputPath;
+    }
     if (!s.finishOk && error) {
         *error = s.finishError;
     }
