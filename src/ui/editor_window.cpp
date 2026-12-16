@@ -1043,7 +1043,7 @@ struct EditorWindow::Impl {
         x += toolW + toolGap;
         placeItem(ToolbarItemId::Redo, x, toolW, toolH, document.CanRedo());
 
-        const int saveBtnW = Scaled(74);
+        const int saveBtnW = Scaled(82);
         const int saveBtnH = Scaled(32);
         const int saveGap = Scaled(6);
         const int rightOverwriteX = (std::max)(x + toolW + Scaled(8), clientW - marginX - saveBtnW);

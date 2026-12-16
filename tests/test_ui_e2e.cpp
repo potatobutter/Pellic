@@ -6041,9 +6041,9 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
         {pellic::UiTextId::SettingsHotkeyRecordRegion, 234.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyRecordActiveDisplay, 234.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyRecordAllDisplays, 234.0f, 12, FW_MEDIUM},
-        // Editor: 74 DIP save buttons (11.5 DIP text, measured at 12), 68 DIP Apply / 86 DIP Cancel.
-        {pellic::UiTextId::EditorSaveOverwrite, 66.0f, 12, FW_NORMAL},
-        {pellic::UiTextId::EditorSaveCopy, 66.0f, 12, FW_BOLD},
+        // Editor: 82 DIP save buttons (11.5 DIP text, measured at 12), 68 DIP Apply / 86 DIP Cancel.
+        {pellic::UiTextId::EditorSaveOverwrite, 74.0f, 12, FW_NORMAL},
+        {pellic::UiTextId::EditorSaveCopy, 74.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropApply, 60.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropCancel, 78.0f, 12, FW_NORMAL},
         // Gallery: 132 DIP empty-state capture button (12 DIP semibold).
