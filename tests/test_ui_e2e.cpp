@@ -6042,7 +6042,9 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
         {pellic::UiTextId::SettingsHotkeyRecordActiveDisplay, 234.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyRecordAllDisplays, 234.0f, 12, FW_MEDIUM},
         // Editor: 74 DIP save buttons (11.5 DIP text, measured at 12), 68 DIP Apply / 86 DIP Cancel.
-        {pellic::UiTextId::EditorSaveOverwrite, 66.0f, 12, FW_NORMAL},
+        // The Japanese "Overwrite" label reaches 68.6 in the wider fallback font of machines without the
+        // Japanese UI fonts (the CI image), which still fits the 74 DIP button, so it is allowed 70.
+        {pellic::UiTextId::EditorSaveOverwrite, 70.0f, 12, FW_NORMAL},
         {pellic::UiTextId::EditorSaveCopy, 66.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropApply, 60.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropCancel, 78.0f, 12, FW_NORMAL},
