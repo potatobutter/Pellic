@@ -44,12 +44,25 @@ constexpr UINT_PTR kTimerHiddenPoll = 4;
 // interim slice): at the cap the overlay shows with the logical window-level highlight
 // (fully usable: drag, click, Esc) and refines when an answer arrives. The deadline is
 // absolute from capture start (see PollCursorWhileHidden): a re-request while hidden
-// never restarts it, so nothing keeps the overlay hidden longer than about 550 ms.
+// never restarts it. When a live helper still has the current point's
+// request outstanding at the cap, the wait extends once to 750 ms from
+// capture start (kRevealCapExtendedMs) so the element-level answer wins the
+// first frame; nothing keeps the overlay hidden longer than about 800 ms.
 // The 319-838 ms "cold first replies" once quoted here came from a test window whose
 // owner thread sleeps between messages; real app windows answer far sooner. A late
 // answer is still applied after the cap (highlight hold / sticky targets included)
 // and still starts the prefetch exactly as an on-time answer does.
 constexpr UINT kRevealCapMs = 500;
+// Absolute outer bound of the hidden wait: when the probe session is alive
+// with the current point's request still outstanding at the 500 ms cap, the
+// wait extends to 750 ms from capture start so a region-level answer that
+// is genuinely under way (a late-ready helper, a slow deep FindAll) reveals
+// with the element instead of the window. The first early/partial/complete
+// (or region-level interim) answer inside the extension reveals at once;
+// at 750 ms the logical window highlight shows as before. A helper that
+// could not start, died, or has nothing outstanding never extends: the
+// plain 500 ms cap applies.
+constexpr UINT kRevealCapExtendedMs = 750;
 // While the overlay is hidden it receives no mouse messages, so the real cursor is
 // polled on a timer and the hover point re-resolved when the cursor physically moves.
 constexpr UINT kHiddenPollMs = 20;
@@ -831,6 +844,8 @@ bool CaptureOverlay::Start(
     firstFramePrelimMs_ = 0;
     firstFrameLevels_ = 0;
     firstFrameElement_ = false;
+    capExtended_ = false;
+    prelimSentTickMs_ = 0;
     completeChangedHighlight_ = false;
     completeChangedKnown_ = false;
     dragRect_ = {};
@@ -1064,9 +1079,16 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                 }
                 if (awaitingReveal_) {
+                    // At the 500 ms cap with a live helper answer still under
+                    // way, extend once to the absolute 750 ms bound; the
+                    // re-armed timer (or the poll) fires the cap there.
+                    if (TryExtendRevealCap()) {
+                        return 0;
+                    }
                     // Bounded hidden wait expired with no applied answer (slow/hung
-                    // helper): show the overlay with the logical window-level highlight
-                    // instead of waiting longer. RevealOverlay forces the first frame.
+                    // helper): show the overlay with the best chain in hand
+                    // (the logical window level when nothing better landed).
+                    // RevealOverlay forces the first frame.
                     RevealOverlay(RevealReason::CapTimer);
                 }
                 return 0;
@@ -1979,6 +2001,8 @@ void CaptureOverlay::CleanupResources() noexcept {
     firstFramePrelimMs_ = 0;
     firstFrameLevels_ = 0;
     firstFrameElement_ = false;
+    capExtended_ = false;
+    prelimSentTickMs_ = 0;
     completeChangedHighlight_ = false;
     completeChangedKnown_ = false;
     chain_.clear();
@@ -2100,7 +2124,14 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     if (!resolvedLocally) {
                         ++stats_.probeRequests;
                     }
-                    probe_.Request(snap->hwnd, screenPt, !snapHit, snapSmallElements_);
+                    // Pre-reveal requests carry the capture-start tick so the
+                    // helper's partial-answer deadline anchors at capture
+                    // start (see element_probe.cpp); after the reveal the
+                    // plain receipt-relative rule applies. A re-request
+                    // while still hidden carries the same absolute tick.
+                    const ULONGLONG captureAnchorTick = hotkeyTickMs_ != 0 ? hotkeyTickMs_ : startedAtMs_;
+                    probe_.Request(snap->hwnd, screenPt, !snapHit, snapSmallElements_,
+                                   static_cast<uint64_t>(captureAnchorTick), awaitingReveal_);
                 }
                 if (resolvedLocally) {
                     ++stats_.localResolutions;
@@ -2416,6 +2447,9 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     // chain is not interim-exempt), while a finer interim chain may still
     // apply and add its levels. The complete answer follows either way.
     const bool preliminary = res.isEarlyAnswer || res.isPartialAnswer;
+    if (preliminary && prelimSentTickMs_ == 0) {
+        prelimSentTickMs_ = res.answerSentTickMs != 0 ? res.answerSentTickMs : res.answerReceivedTickMs;
+    }
     if (!res.isInterim && !preliminary && lastRequestAtMs_ != 0 && res.point.x == lastRequestPt_.x &&
         res.point.y == lastRequestPt_.y && stats_.roundTripMs.size() < 4096) {
         stats_.roundTripMs.push_back(static_cast<unsigned>(NowMs() - lastRequestAtMs_));
@@ -2441,7 +2475,23 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     const bool covers = ::PtInRect(&leaf, cursorScreenPt_) != FALSE;
     const bool closeEnough = std::abs(cursorScreenPt_.x - res.point.x) <= kProbeStaleSlackPx &&
                       std::abs(cursorScreenPt_.y - res.point.y) <= kProbeStaleSlackPx;
-    if (!covers && !closeEnough) {
+    // A preliminary prefix for the previous point stays usable before the
+    // reveal when its deepest kept region (the innermost mayBeDefault level)
+    // still contains the current cursor: the cursor may have moved within
+    // that region, outside the small leaf/control the query point hit and
+    // beyond the stale slack, while the latest-wins re-request for the new
+    // point is still in flight. The prefix is applied at the current cursor,
+    // so its default level is recomputed for this point below.
+    bool coversPrelimRegion = false;
+    if (preliminary) {
+        for (size_t i = next.size(); i-- > 0;) {
+            if (next[i].mayBeDefault) {
+                coversPrelimRegion = ::PtInRect(&next[i].rect, cursorScreenPt_) != FALSE;
+                break;
+            }
+        }
+    }
+    if (!covers && !closeEnough && !coversPrelimRegion) {
         return false;  // stale answer: the pending request for the current point still applies
     }
     // Default = innermost large region containing the cursor (over the page: the content area;
@@ -2533,8 +2583,19 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
     preliminaryApplied_ = preliminary ? true : (complete ? false : preliminaryApplied_);
     ClearHighlightHold();
     RefreshHoverFromChain();
+    // A window-level interim must not reveal a still-hidden overlay: keep
+    // waiting (the extended cap bounds the wait) for the real answer, whose
+    // chain replaces this one without a widen block (chainFromInterim_).
+    // An interim that resolves to a region level may still reveal. When the
+    // cap fires, the best chain in hand (this interim's included) is shown.
+    bool interimWindowOnly = false;
+    if (awaitingReveal_ && res.isInterim && !chain_.empty()) {
+        const int winIdxNow = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+        interimWindowOnly =
+            ::EqualRect(&hoverRect_, &chain_[static_cast<size_t>(winIdxNow)].rect) != FALSE;
+    }
     // Record what the first visible frame will be (the reveal below).
-    if (awaitingReveal_ && ::wcscmp(firstFrameKind_, L"none") == 0) {
+    if (awaitingReveal_ && !interimWindowOnly && ::wcscmp(firstFrameKind_, L"none") == 0) {
         firstFrameKind_ = res.isEarlyAnswer ? L"early"
                             : res.isPartialAnswer ? L"partial"
                             : res.isInterim ? L"interim"
@@ -2555,7 +2616,7 @@ bool CaptureOverlay::ApplyProbeResult(ElementProbeResult& res) {
             ::EqualRect(&prevHoverBeforeApply, &hoverRect_) == FALSE;
         completeChangedKnown_ = true;
     }
-    if (awaitingReveal_) {
+    if (awaitingReveal_ && !interimWindowOnly) {
         RevealOverlay(res.isEarlyAnswer ? RevealReason::EarlyAnswer
                         : res.isPartialAnswer ? RevealReason::PartialAnswer
                         : res.isInterim ? RevealReason::InterimFallback
@@ -2716,6 +2777,8 @@ void CaptureOverlay::LogCaptureTiming(bool force) {
             std::to_wstring(rel64(firstFrameSentTickMs_)) +
             L" firstFrameLevels=" + std::to_wstring(firstFrameLevels_) +
             L" prelimMs=" + std::to_wstring(firstFramePrelimMs_) +
+            L" prelimSentAt=" + std::to_wstring(rel64(prelimSentTickMs_)) +
+            L" capExtended=" + (capExtended_ ? L"yes" : L"no") +
             L" slowest=" + std::to_wstring(firstAnswerSlowestMs_) + L"ms/" +
             std::to_wstring(firstAnswerSlowestChildren_) + L"children@d" +
             std::to_wstring(firstAnswerSlowestDepth_) +
@@ -2853,13 +2916,27 @@ void CaptureOverlay::PollCursorWhileHidden() {
     // start (startedAtMs_), never from the latest re-request, so a cursor move while
     // hidden (which re-requests latest-wins in UpdateHoverAt) cannot restart the wait.
     // This also bounds the hidden wait if the cap timer itself could not be armed.
+    // At 500 ms a live outstanding request extends the bound once to 750 ms
+    // (TryExtendRevealCap); at 750 ms the cap fires regardless. While
+    // extended, cursor polling below continues so a move still re-requests.
     if (startedAtMs_ != 0 && NowMs() - startedAtMs_ >= kRevealCapMs) {
         while (awaitingReveal_ && ApplyElementResult()) {
         }
-        if (awaitingReveal_) {
-            RevealOverlay(RevealReason::CapTimer);
+        if (!awaitingReveal_) {
+            return;
         }
-        return;
+        const ULONGLONG elapsedMs = NowMs() - startedAtMs_;
+        if (elapsedMs >= kRevealCapExtendedMs) {
+            RevealOverlay(RevealReason::CapTimer);
+            return;
+        }
+        if (!capExtended_ && TryExtendRevealCap()) {
+            // Stay hidden until the extended bound; fall through to the
+            // cursor poll so moves keep re-requesting the current point.
+        } else if (!capExtended_) {
+            RevealOverlay(RevealReason::CapTimer);
+            return;
+        }
     }
     POINT pt{};
     if (!::GetCursorPos(&pt)) {
@@ -2877,6 +2954,26 @@ void CaptureOverlay::PollCursorWhileHidden() {
     // Re-resolves the point and re-requests beyond the stale slack; a final target
     // (desktop/taskbar) reveals immediately, a probed window stays hidden.
     UpdateHoverAt(cursorScreenPt_);
+}
+
+bool CaptureOverlay::TryExtendRevealCap() {
+    if (capExtended_ || !awaitingReveal_ || startedAtMs_ == 0) {
+        return false;
+    }
+    const ULONGLONG elapsedMs = NowMs() - startedAtMs_;
+    if (elapsedMs < kRevealCapMs || elapsedMs >= kRevealCapExtendedMs) {
+        return false;
+    }
+    // Lock-free atomic read only: never blocks the UI thread on the worker.
+    if (!probe_.HasLiveOutstandingRequest()) {
+        return false;
+    }
+    capExtended_ = true;
+    if (hwnd_ && revealTimerArmed_) {
+        const ULONGLONG remaining = kRevealCapExtendedMs - elapsedMs;
+        ::SetTimer(hwnd_, kTimerRevealCap, static_cast<UINT>(remaining > 0 ? remaining : 1), nullptr);
+    }
+    return true;
 }
 
 void CaptureOverlay::ArmRevealTimers() {

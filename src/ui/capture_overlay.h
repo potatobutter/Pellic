@@ -121,6 +121,12 @@ public:
         return ::wcscmp(firstFrameKind_, L"none") == 0 ? 0 : 5;
     }
     bool CompleteChangedHighlightForTest() const noexcept { return completeChangedKnown_ && completeChangedHighlight_; }
+    // True when the 500 ms reveal cap was extended toward 750 ms because a
+    // live helper still had the current point's request outstanding.
+    bool CapExtendedForTest() const noexcept { return capExtended_; }
+    // GetTickCount64 when the first preliminary (early/partial) frame was
+    // sent by the helper, 0 when none arrived this capture.
+    uint64_t PrelimSentTickForTest() const noexcept { return prelimSentTickMs_; }
     // Prefetch cache state (tests prove a window change resolves instantly from a
     // prefetched snapshot and that the cache is empty with regions off).
     bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
@@ -223,6 +229,10 @@ private:
     void PollCursorWhileHidden();
     void ArmRevealTimers();
     void DisarmRevealTimers() noexcept;
+    // At the 500 ms reveal cap: extends the absolute deadline toward 750 ms
+    // (rearming the cap timer) when the probe session is alive with the
+    // current point's request still outstanding. Returns true when extended.
+    bool TryExtendRevealCap();
     void RefreshHoverFromChain();
     // True when switching the highlight to `next` would only widen it to an ancestor level
     // (a rectangle strictly containing the shown one) while the cursor is still inside the
@@ -362,6 +372,8 @@ private:
     uint32_t firstFramePrelimMs_ = 0;
     uint32_t firstFrameLevels_ = 0;
     bool firstFrameElement_ = false;
+    bool capExtended_ = false;
+    uint64_t prelimSentTickMs_ = 0;
     bool completeChangedHighlight_ = false;
     bool completeChangedKnown_ = false;
     ElementProbe probe_;
