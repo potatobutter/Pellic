@@ -66,7 +66,9 @@ struct WireRequest {
     uint64_t hwnd = 0;
     int32_t x = 0;
     int32_t y = 0;
+    uint64_t captureStartTickMs = 0;  // mirrors element_probe.cpp
 };
+static_assert(sizeof(WireRequest) == 32, "WireRequest layout must match element_probe.cpp");
 struct WireElement {
     RECT rc{};
     int32_t kind = 0;

@@ -119,7 +119,8 @@ public:
     // and send one even when its anchor is unchanged; without it the helper may skip
     // re-collection and send an anchor-only reply, which keeps the tray's snapshot.
     void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false,
-                 bool includeSmallElements = true);
+                 bool includeSmallElements = true, uint64_t captureStartTickMs = 0,
+                 bool preReveal = false);
     // Asks the helper to collect whole-window snapshots of the given windows (the caller
     // passes only at-least-partly-visible ones; ordered nearest-first from cursorPt with
     // firstHwnd, the window the cursor is on, always first; excludeHwnd skipped) in the
@@ -141,6 +142,12 @@ public:
     // Joins the worker (waits a bounded time; a stuck cross-process call is left to finish alone).
     void Stop();
     bool IsRunning() const noexcept;
+    // True while the helper session is alive and a real request for the current
+    // point is still outstanding (pending or in flight, interim delivered or
+    // not). Lock-free atomics only: the overlay reads this on its UI thread at
+    // the reveal cap to decide whether waiting a little longer can still
+    // produce an element-level first frame.
+    bool HasLiveOutstandingRequest() const noexcept;
 
     struct State;
 

@@ -49,6 +49,12 @@ constexpr uint32_t kWireRequestPrefetchBatch = 2;
 // the default highlight fixed (DefaultFixedByPrefix) exactly as the tray
 // will build it.
 constexpr uint32_t kWireRequestLargeOnly = 4;
+// WireRequest.reserved flag: this request was issued before the first reveal
+// (the overlay is still hidden), so the helper's time-based partial answer
+// deadline is anchored at the capture start carried in the request instead
+// of at the helper's receipt time. Requests after the reveal do not set it
+// and keep the plain receipt-relative rule.
+constexpr uint32_t kWireRequestPreReveal = 8;
 // WireReplyHeader.reserved tags which frame this is (the reply pipe is a stream of
 // tagged frames because prefetch frames can land between a real request and its
 // answer): 0 = a real query answer, 1 = one prefetched window snapshot,
@@ -88,8 +94,16 @@ constexpr uint32_t kWireReplyDescentPartial = 7;
 // reveal cap measured from capture start (the request itself is issued
 // shortly after the grab). Checked by a watcher thread reading the path the
 // descent publishes before every FindAll call, so a blocking call cannot
-// delay it.
+// delay it. Requests issued before the first reveal (kWireRequestPreReveal)
+// instead anchor at the capture start the tray carries in the request:
+// capture start + 400 ms, but never less than ~120 ms after the helper
+// received the request (kPartialAnswerMinAfterReceiptMs). A helper that
+// only became ready at capture + 350 ms then still answers partial in time
+// for the (possibly extended) reveal, instead of always missing it. A
+// missing or implausible tick falls back to this plain 300 ms rule.
 constexpr auto kPartialAnswerAfter = std::chrono::milliseconds(300);
+constexpr auto kPartialAnswerCaptureAnchorMs = std::chrono::milliseconds(400);
+constexpr auto kPartialAnswerMinAfterReceiptMs = std::chrono::milliseconds(120);
 // Answer source carried on real/snapshot frames (header.source). 0 = none
 // (Win32 fallback / unknown). On a snapshot frame header.chainMs carries the
 // snapshot walk time instead of the chain build time.
@@ -227,7 +241,13 @@ struct WireRequest {
     uint64_t hwnd = 0;
     int32_t x = 0;
     int32_t y = 0;
+    // GetTickCount64 of the capture start (same machine, tray and helper are
+    // the same exe). 0 = unknown. Only meaningful together with
+    // kWireRequestPreReveal; the helper validates it before anchoring the
+    // partial-answer deadline at it.
+    uint64_t captureStartTickMs = 0;
 };
+static_assert(sizeof(WireRequest) == 32, "WireRequest layout must match tests/fake_probe_helper.cpp");
 #pragma pack(pop)
 
 // One reply entry: a raw rectangle plus its ElementKind (helper side maps the UIA control
@@ -2612,6 +2632,21 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
 
 void HelperLoop(HANDLE in, HANDLE out) {
     const auto helperStart = std::chrono::steady_clock::now();
+    // Test-only: PELLIC_ELEMENT_PROBE_START_DELAY_MS sleeps before any session
+    // work, simulating a helper process that only becomes ready hundreds of
+    // ms after capture start (cold, loaded notebook). The tray-side spawned
+    // tick is recorded at CreateProcess, so ready lags by this delay.
+    {
+        wchar_t buf[16]{};
+        const DWORD n = ::GetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_START_DELAY_MS", buf, 16);
+        long delayMs = 0;
+        if (n > 0 && n < 16) {
+            delayMs = std::wcstol(buf, nullptr, 10);
+        }
+        if (delayMs > 0) {
+            ::Sleep(static_cast<DWORD>(delayMs > 10000 ? 10000 : delayMs));
+        }
+    }
     auto frames = std::make_shared<OutFrames>();
     frames->out = out;
     frames->WriteProgress(kStageProcessCreated, 0, nullptr);
@@ -2787,16 +2822,34 @@ void HelperLoop(HANDLE in, HANDLE out) {
             const bool watcherDisabled =
                 ::GetEnvironmentVariableW(L"PELLIC_ELEMENT_PROBE_NO_PARTIAL_WATCHER", noWatcherBuf, 4) == 1 &&
                 noWatcherBuf[0] == L'1';
+            // Partial-answer deadline. Pre-reveal requests anchor at the
+            // capture start carried in the request (capture + 400 ms, but at
+            // least ~120 ms after this helper received the request); anything
+            // else -- post-reveal requests, or a missing/implausible tick --
+            // keeps the plain receipt-relative 300 ms rule. The watcher keeps
+            // polling past the deadline until a usable prefix exists.
+            auto partialDeadline = requestStart + kPartialAnswerAfter;
+            if ((req.reserved & kWireRequestPreReveal) != 0 && req.captureStartTickMs != 0) {
+                const uint64_t receiptTick = ::GetTickCount64();
+                const uint64_t capTick = req.captureStartTickMs;
+                if (capTick <= receiptTick && receiptTick - capTick <= 10000) {
+                    const uint64_t targetTick = capTick + static_cast<uint64_t>(kPartialAnswerCaptureAnchorMs.count());
+                    const uint64_t earliestTick =
+                        receiptTick + static_cast<uint64_t>(kPartialAnswerMinAfterReceiptMs.count());
+                    const uint64_t deadlineTick = targetTick > earliestTick ? targetTick : earliestTick;
+                    partialDeadline = requestStart +
+                                      std::chrono::milliseconds(static_cast<long long>(deadlineTick - receiptTick));
+                }
+            }
             try {
                 if (!watcherDisabled) {
                 std::thread([frames, publish, prelimSent, completeSent, reqHwnd, requestStart,
-                             helperStart]() {
+                             helperStart, partialDeadline]() {
                     while (!publish->done.load() && !completeSent->load()) {
                         if (prelimSent->load()) {
                             return;
                         }
-                        if (std::chrono::steady_clock::now() >=
-                            requestStart + kPartialAnswerAfter) {
+                        if (std::chrono::steady_clock::now() >= partialDeadline) {
                             std::vector<ElementRect> path;
                             RECT win{}, virt{};
                             int minSize = kMinElementSizeDip;
@@ -3135,6 +3188,8 @@ struct ElementProbe::State {
         POINT pt{};
         bool wantSnapshot = false;
         bool includeSmallElements = true;
+        uint64_t captureStartTickMs = 0;
+        bool preReveal = false;
     };
     struct PendingPrefetch {
         std::vector<WindowSnapRect> windows;
@@ -3153,6 +3208,11 @@ struct ElementProbe::State {
     // Helper progress tracking (updated by the worker as progress frames are
     // demultiplexed; read by the timeout/cancel logs and Stop()).
     std::atomic<bool> helperSpawned{false};
+    // Live-session / outstanding-request state for the overlay's reveal-cap
+    // decision (see HasLiveOutstandingRequest). Written only by the worker
+    // and by Request()/Stop() on the tray thread, read lock-free.
+    std::atomic<bool> helperAlive{false};
+    std::atomic<bool> requestOutstanding{false};
     // Prewarm() asks the worker to spawn the helper before any request.
     std::atomic<bool> wantHelper{false};
     std::atomic<uint64_t> helperSpawnedTickMs{0};
@@ -3523,7 +3583,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             helperTried = true;
             if (!SpawnHelper(session)) {
                 session = HelperSession{};
+                st->helperAlive.store(false);
             } else {
+                st->helperAlive.store(true);
                 reader.Reset(session.fromChild);
                 st->helperSpawnedTickMs.store(::GetTickCount64());
                 st->helperSpawned.store(true);
@@ -3575,6 +3637,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                L" ms, helper progress=" + std::to_wstring(st->lastProgressElapsedMs.load()) + L" ms";
     };
     const auto closeHelper = [&]() {
+        st->helperAlive.store(false);
         session.Close();
         reader.Reset(nullptr);
         framesOutstanding = false;
@@ -3725,7 +3788,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         if (session.process) {
             WireRequest wire;
             wire.reserved = (req.wantSnapshot ? kWireRequestWantSnapshot : 0) |
-                            (req.includeSmallElements ? 0 : kWireRequestLargeOnly);
+                            (req.includeSmallElements ? 0 : kWireRequestLargeOnly) |
+                            (req.preReveal ? kWireRequestPreReveal : 0);
+            wire.captureStartTickMs = req.captureStartTickMs;
             wire.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.hwnd));
             wire.x = req.pt.x;
             wire.y = req.pt.y;
@@ -3853,6 +3918,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 LogInfo(L"probe", L"probe wait ended before a real answer (capture cancelled): " +
                                       stageSummary(elapsedMs));
             }
+            st->requestOutstanding.store(false);
             return;
         }
         if (answered) {
@@ -3864,6 +3930,17 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             res.snapshot = BuildWin32Snapshot(req.hwnd, req.pt, res.elements);
         }
         deliver(std::move(res));
+        // The complete answer (or the Win32 fallback) is delivered: nothing
+        // for this request is outstanding any more, unless a newer request
+        // was queued while this one was in flight (latest-wins keeps it
+        // outstanding). Preliminary and interim deliveries deliberately do
+        // not clear this: the complete answer is still to come.
+        {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (!st->pending.has_value()) {
+                st->requestOutstanding.store(false);
+            }
+        }
     };
 
     // One prefetch batch: writes the work list, then streams tagged frames as the
@@ -4133,7 +4210,7 @@ bool ElementProbe::Prewarm() {
 }
 
 void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot,
-                           bool includeSmallElements) {
+                           bool includeSmallElements, uint64_t captureStartTickMs, bool preReveal) {
     if (!state_ || !targetWindow) {
         return;
     }
@@ -4142,8 +4219,9 @@ void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot,
         if (state_->stop.load()) {
             return;
         }
-        state_->pending =
-            State::PendingRequest{targetWindow, screenPt, wantSnapshot, includeSmallElements};
+        state_->pending = State::PendingRequest{targetWindow, screenPt, wantSnapshot,
+                                                 includeSmallElements, captureStartTickMs, preReveal};
+        state_->requestOutstanding.store(true);
     }
     state_->cv.notify_all();
 }
@@ -4202,6 +4280,8 @@ void ElementProbe::Stop() {
     std::shared_ptr<State> st = std::move(state_);
     std::unique_lock<std::mutex> lock(st->mutex);
     st->stop.store(true);
+    st->requestOutstanding.store(false);
+    st->helperAlive.store(false);
     st->pending.reset();
     st->notify = nullptr;
     st->cv.notify_all();
@@ -4219,6 +4299,11 @@ void ElementProbe::Stop() {
 
 bool ElementProbe::IsRunning() const noexcept {
     return state_ != nullptr;
+}
+
+bool ElementProbe::HasLiveOutstandingRequest() const noexcept {
+    return state_ && state_->helperAlive.load() && state_->requestOutstanding.load() &&
+           !state_->stop.load();
 }
 
 }  // namespace pellic
