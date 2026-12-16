@@ -94,8 +94,10 @@ struct Mp4Writer::Impl {
     HRESULT hr = S_OK;
 
     bool Fail(const wchar_t* what, HRESULT code) {
-        hr = code;
-        error = HrText(what, code);
+        if (SUCCEEDED(hr)) {
+            hr = code;
+            error = HrText(what, code);
+        }
         return false;
     }
 };
@@ -256,17 +258,22 @@ bool Mp4Writer::WriteVideo(const uint8_t* bgra, int stride, LONGLONG timestamp10
             std::memcpy(dst + static_cast<size_t>(y) * rowBytes, bgra + static_cast<size_t>(y) * stride, rowBytes);
         }
     }
-    buffer->Unlock();
-    buffer->SetCurrentLength(size);
+    hr = buffer->Unlock();
+    if (FAILED(hr)) return s.Fail(L"IMFMediaBuffer::Unlock(video)", hr);
+    hr = buffer->SetCurrentLength(size);
+    if (FAILED(hr)) return s.Fail(L"IMFMediaBuffer::SetCurrentLength(video)", hr);
 
     ComPtr<IMFSample> sample;
     hr = ::MFCreateSample(&sample);
     if (FAILED(hr)) {
         return s.Fail(L"MFCreateSample", hr);
     }
-    sample->AddBuffer(buffer.Get());
-    sample->SetSampleTime(timestamp100ns);
-    sample->SetSampleDuration(duration100ns);
+    hr = sample->AddBuffer(buffer.Get());
+    if (FAILED(hr)) return s.Fail(L"IMFSample::AddBuffer(video)", hr);
+    hr = sample->SetSampleTime(timestamp100ns);
+    if (FAILED(hr)) return s.Fail(L"IMFSample::SetSampleTime(video)", hr);
+    hr = sample->SetSampleDuration(duration100ns);
+    if (FAILED(hr)) return s.Fail(L"IMFSample::SetSampleDuration(video)", hr);
     hr = s.writer->WriteSample(s.videoStream, sample.Get());
     if (FAILED(hr)) {
         return s.Fail(L"WriteSample(video)", hr);
@@ -279,6 +286,8 @@ bool Mp4Writer::WriteAudio(const int16_t* samples, uint32_t frames, LONGLONG tim
     if (!s.writer || !s.began || s.finalized || !s.haveAudio || frames == 0) {
         return false;
     }
+    if (FAILED(s.hr)) return false;
+    if (!samples || frames > MAXDWORD / 4) return s.Fail(L"invalid audio buffer", E_INVALIDARG);
     const DWORD size = frames * 4;
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = ::MFCreateMemoryBuffer(size, &buffer);
@@ -286,18 +295,25 @@ bool Mp4Writer::WriteAudio(const int16_t* samples, uint32_t frames, LONGLONG tim
         return s.Fail(L"MFCreateMemoryBuffer(audio)", hr);
     }
     BYTE* dst = nullptr;
-    if (FAILED(buffer->Lock(&dst, nullptr, nullptr))) {
-        return s.Fail(L"IMFMediaBuffer::Lock(audio)", E_FAIL);
+    hr = buffer->Lock(&dst, nullptr, nullptr);
+    if (FAILED(hr)) {
+        return s.Fail(L"IMFMediaBuffer::Lock(audio)", hr);
     }
     std::memcpy(dst, samples, size);
-    buffer->Unlock();
-    buffer->SetCurrentLength(size);
+    hr = buffer->Unlock();
+    if (FAILED(hr)) return s.Fail(L"IMFMediaBuffer::Unlock(audio)", hr);
+    hr = buffer->SetCurrentLength(size);
+    if (FAILED(hr)) return s.Fail(L"IMFMediaBuffer::SetCurrentLength(audio)", hr);
 
     ComPtr<IMFSample> sample;
-    ::MFCreateSample(&sample);
-    sample->AddBuffer(buffer.Get());
-    sample->SetSampleTime(timestamp100ns);
-    sample->SetSampleDuration(static_cast<LONGLONG>(frames) * 10000000LL / 48000);
+    hr = ::MFCreateSample(&sample);
+    if (FAILED(hr)) return s.Fail(L"MFCreateSample(audio)", hr);
+    hr = sample->AddBuffer(buffer.Get());
+    if (FAILED(hr)) return s.Fail(L"IMFSample::AddBuffer(audio)", hr);
+    hr = sample->SetSampleTime(timestamp100ns);
+    if (FAILED(hr)) return s.Fail(L"IMFSample::SetSampleTime(audio)", hr);
+    hr = sample->SetSampleDuration(static_cast<LONGLONG>(frames) * 10000000LL / 48000);
+    if (FAILED(hr)) return s.Fail(L"IMFSample::SetSampleDuration(audio)", hr);
     hr = s.writer->WriteSample(s.audioStream, sample.Get());
     if (FAILED(hr)) {
         return s.Fail(L"WriteSample(audio)", hr);
@@ -322,10 +338,10 @@ int64_t Mp4Writer::VideoBacklog() const noexcept {
 bool Mp4Writer::Finalize() {
     Impl& s = *impl_;
     if (!s.writer || s.finalized) {
-        return s.finalized;
+        return s.finalized && SUCCEEDED(s.hr);
     }
     s.finalized = true;
-    bool ok = true;
+    bool ok = SUCCEEDED(s.hr);
     if (s.began) {
         const HRESULT hr = s.writer->Finalize();
         if (FAILED(hr)) {

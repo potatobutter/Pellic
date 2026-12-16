@@ -12,6 +12,7 @@ Everything stays on your PC, in your own user profile:
 | --- | --- |
 | Screenshots | `Pictures\Pellic` |
 | Screen recordings (MP4 / GIF) | `Videos\Pellic` |
+| Incomplete recording and local session receipt | `Videos\Pellic\.pending` |
 | Settings (shortcuts, options) | `%LOCALAPPDATA%\Pellic\settings.ini` (next to `Pellic.exe` in portable mode) |
 | Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` (next to `Pellic.exe` in portable mode) |
 | Diagnostic log and crash dumps | `%LOCALAPPDATA%\Pellic\logs` (next to `Pellic.exe` in portable mode) |
@@ -19,6 +20,8 @@ Everything stays on your PC, in your own user profile:
 The diagnostic log records events such as start, exit and errors (with error codes and at most a file name); it never contains what you captured, window titles or your folder names, and is capped at about 2 MB. When Pellic crashes it writes a crash dump (a snapshot of its own memory at that moment, which may include parts of what was on screen) to the same folder and keeps only the latest five. Neither is ever sent: they are there so you can attach them to a bug report yourself if you choose ("Open logs folder" in the tray menu opens the folder).
 
 Captures are also copied to the Windows clipboard so you can paste them. Deleting these folders removes everything Pellic has stored; uninstalling Pellic never deletes your captures.
+
+While recording, media is written under `.pending` with a small receipt containing its intended file name. It becomes a gallery item only after finalization succeeds. Interrupted or failed recordings stay there for manual recovery or deletion; they are not uploaded, automatically published, or silently deleted. They may contain captured video and audio.
 
 ## Microphone
 
@@ -35,6 +38,8 @@ Questions about this policy: open an issue in the Pellic GitHub repository.
 Pellic はデータを一切収集しません。アカウント、解析、テレメトリ、クラッシュレポートの送信、広告はなく、ネットワーク接続も行いません（更新確認もありません）。撮影した画像や録画は、ユーザー自身がコピー・共有しない限り PC の外に出ません。
 
 保存先はすべて自分の PC のユーザープロファイル内です：スクリーンショットは `Pictures\Pellic`、録画は `Videos\Pellic`、設定とサムネイルキャッシュは `%LOCALAPPDATA%\Pellic`（ポータブル版では `Pellic.exe` と同じフォルダー）です。撮影した画像はクリップボードにもコピーされます。
+
+録画中は `Videos\Pellic\.pending` に動画・音声と予定ファイル名を含む小さなreceiptを保存し、最終化に成功してからギャラリーへ公開します。失敗や中断で残ったファイルは、手動で救済・削除できるよう保持します。自動公開・無断削除・送信はしません。
 
 不具合の調査用に、動作ログとクラッシュダンプを `%LOCALAPPDATA%\Pellic\logs`（ポータブル版では `Pellic.exe` と同じフォルダーの `data\logs`）に保存します。ログには起動・終了・エラーなどの出来事とエラー番号（ファイル名まで）だけを書き、撮影内容、ウインドウのタイトル、フォルダー名は書きません。合計は約 2 MB までです。クラッシュダンプは Pellic が落ちたときのメモリの写しで、そのとき画面に出ていた内容の一部を含むことがあります。最新の 5 個だけを残します。どちらも送信されることはなく、不具合を報告するときにユーザーが自分で添付するためのものです（トレイメニューの「ログフォルダを開く」で開けます）。
 

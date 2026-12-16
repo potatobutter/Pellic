@@ -1,4 +1,6 @@
 #include "ui/editor_window.h"
+#include "core/editor_document.h"
+#include "core/editor_save.h"
 
 #include <windows.h>
 #include <objidl.h>
@@ -344,13 +346,6 @@ void DrawShapeWithGraphics(
     }
 }
 
-struct UndoEntry {
-    bool hasBaseImage = false;
-    ImageBuffer baseImage;
-    std::vector<EditorAnnotation> annotations;
-    bool dirty = false;
-};
-
 struct ToolbarButtonInfo {
     RECT rect{};
     bool visible = false;
@@ -368,17 +363,15 @@ struct EditorWindow::Impl {
     bool mouseTracked = false;
 
     std::optional<GdiplusScope> gdipScope;
-    std::wstring currentPath;
+    EditorDocument<ImageBuffer, EditorAnnotation> document{BufferByteSize, kMaxUndoSteps, kMaxHistoryBitmapBytes};
+    std::wstring& currentPath = document.currentPath;
     std::wstring fileName;
     EditorCallbacks callbacks;
 
-    ImageBuffer baseImage;
+    ImageBuffer& baseImage = document.baseImage;
     ImageBuffer cachedPreview;
     ImageBuffer backBuffer;
-    std::vector<EditorAnnotation> annotations;
-    std::deque<UndoEntry> undoStack;
-    std::deque<UndoEntry> redoStack;
-    bool dirty = false;
+    std::vector<EditorAnnotation>& annotations = document.annotations;
 
     // Tool & style state
     EditorTool currentTool = EditorTool::View;
@@ -901,7 +894,7 @@ struct EditorWindow::Impl {
             changed = true;
         }
         if (changed) {
-            dirty = true;
+            document.MarkChanged();
             UpdateToolbarLayout();
             UpdateWindowTitle();
         }
@@ -932,7 +925,7 @@ struct EditorWindow::Impl {
             return;
         }
         std::wstring title;
-        if (dirty) {
+        if (document.Dirty()) {
             title = L"\u2022 ";
         }
         title += fileName.empty() ? L"Pellic" : fileName;
@@ -956,55 +949,10 @@ struct EditorWindow::Impl {
         Invalidate();
     }
 
-    void TrimHistoryMemory() {
-        while (undoStack.size() > kMaxUndoSteps) {
-            undoStack.pop_front();
-        }
-        while (redoStack.size() > kMaxUndoSteps) {
-            redoStack.pop_front();
-        }
-
-        auto totalHistoryBytes = [&]() -> size_t {
-            size_t total = 0;
-            for (const auto& entry : undoStack) {
-                total += BufferByteSize(entry.baseImage);
-            }
-            for (const auto& entry : redoStack) {
-                total += BufferByteSize(entry.baseImage);
-            }
-            return total;
-        };
-
-        while (totalHistoryBytes() > kMaxHistoryBitmapBytes) {
-            if (!redoStack.empty()) {
-                redoStack.pop_front();
-            } else if (undoStack.size() > 1) {
-                undoStack.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    void PushUndoAnnotationStep() {
-        UndoEntry entry;
-        entry.hasBaseImage = false;
-        entry.annotations = annotations;
-        entry.dirty = dirty;
-        undoStack.push_back(std::move(entry));
-        redoStack.clear();
-        TrimHistoryMemory();
-    }
+    void PushUndoAnnotationStep() { document.PushUndoAnnotations(); }
 
     void PushUndoCropStep(ImageBuffer previousBase) {
-        UndoEntry entry;
-        entry.hasBaseImage = true;
-        entry.baseImage = std::move(previousBase);
-        entry.annotations = annotations;
-        entry.dirty = dirty;
-        undoStack.push_back(std::move(entry));
-        redoStack.clear();
-        TrimHistoryMemory();
+        document.PushUndoCrop(std::move(previousBase));
     }
 
     void UpdateToolbarLayout() {
@@ -1091,9 +1039,9 @@ struct EditorWindow::Impl {
             dividerX[1] = -1;
         }
 
-        placeItem(ToolbarItemId::Undo, x, toolW, toolH, !undoStack.empty());
+        placeItem(ToolbarItemId::Undo, x, toolW, toolH, document.CanUndo());
         x += toolW + toolGap;
-        placeItem(ToolbarItemId::Redo, x, toolW, toolH, !redoStack.empty());
+        placeItem(ToolbarItemId::Redo, x, toolW, toolH, document.CanRedo());
 
         const int saveBtnW = Scaled(74);
         const int saveBtnH = Scaled(32);
@@ -1312,69 +1260,25 @@ struct EditorWindow::Impl {
         Invalidate();
     }
 
-    void Undo() {
+    void ApplyHistory(bool redo) {
         CommitTextEdit();
-        if (undoStack.empty()) {
-            return;
-        }
-        UndoEntry prev = std::move(undoStack.back());
-        undoStack.pop_back();
-
-        UndoEntry redoEntry;
-        redoEntry.annotations = std::move(annotations);
-        redoEntry.dirty = dirty;
-        if (prev.hasBaseImage) {
-            redoEntry.hasBaseImage = true;
-            redoEntry.baseImage = std::move(baseImage);
-            baseImage = std::move(prev.baseImage);
+        const auto change = redo ? document.Redo() : document.Undo();
+        if (!change.applied) return;
+        if (change.bitmapChanged) {
             fitMode = true;
             hasCropRect = false;
             cropRect = RECT{};
             ApplyZoomOrFit();
         }
-        annotations = std::move(prev.annotations);
-        dirty = prev.dirty;
         selectedAnnotation = -1;
-
-        redoStack.push_back(std::move(redoEntry));
-        TrimHistoryMemory();
         RebuildPreview();
         UpdateToolbarLayout();
         UpdateWindowTitle();
         Invalidate();
     }
 
-    void Redo() {
-        CommitTextEdit();
-        if (redoStack.empty()) {
-            return;
-        }
-        UndoEntry next = std::move(redoStack.back());
-        redoStack.pop_back();
-
-        UndoEntry undoEntry;
-        undoEntry.annotations = std::move(annotations);
-        undoEntry.dirty = dirty;
-        if (next.hasBaseImage) {
-            undoEntry.hasBaseImage = true;
-            undoEntry.baseImage = std::move(baseImage);
-            baseImage = std::move(next.baseImage);
-            fitMode = true;
-            hasCropRect = false;
-            cropRect = RECT{};
-            ApplyZoomOrFit();
-        }
-        annotations = std::move(next.annotations);
-        dirty = next.dirty;
-        selectedAnnotation = -1;
-
-        undoStack.push_back(std::move(undoEntry));
-        TrimHistoryMemory();
-        RebuildPreview();
-        UpdateToolbarLayout();
-        UpdateWindowTitle();
-        Invalidate();
-    }
+    void Undo() { ApplyHistory(false); }
+    void Redo() { ApplyHistory(true); }
 
     void CommitCrop() {
         CommitTextEdit();
@@ -1408,7 +1312,7 @@ struct EditorWindow::Impl {
         cropRect = RECT{};
         hoverCropButton = CropButtonId::None;
         pressedCropButton = CropButtonId::None;
-        dirty = true;
+        document.MarkChanged();
         fitMode = true;
         panX = 0.0f;
         panY = 0.0f;
@@ -1441,7 +1345,8 @@ struct EditorWindow::Impl {
         // marks the name as edited ("_edit" appended unless it already says so), so the
         // gallery can tell edited images apart; the unedited file is then removed.
         const std::wstring target = EditedOverwritePath(currentPath);
-        if (composited.Empty() || target.empty() || !composited.SaveAs(target, ImageFormatForPath(currentPath))) {
+        if (composited.Empty() || target.empty() || !SaveEditorSnapshot(document, composited,
+                [&](const ImageBuffer& snapshot) { return snapshot.SaveAs(target, ImageFormatForPath(currentPath)); })) {
             LogError(L"editor", L"overwrite save failed: " + LogFileNameOf(target));
             ShowToast(UiText(UiTextId::EditorSaveFailed), true);
             return;
@@ -1455,7 +1360,6 @@ struct EditorWindow::Impl {
             fileName = ExtractFileName(target);
         }
         composited.CopyToClipboard(hwnd);
-        dirty = false;
         UpdateWindowTitle();
         ShowToast(UiText(UiTextId::EditorSavedOverwrite), false);
         if (callbacks.onSaved) {
@@ -1589,7 +1493,7 @@ struct EditorWindow::Impl {
             const RECT rc = NormalizeRect(ann.bounds);
             ann.bounds = RECT{rc.left, rc.top, rc.left + size.cx, rc.top + size.cy};
         }
-        dirty = true;
+        document.MarkChanged();
         RebuildPreview();
         UpdateToolbarLayout();
         UpdateWindowTitle();
@@ -1866,7 +1770,7 @@ struct EditorWindow::Impl {
         PushUndoAnnotationStep();
         annotations[static_cast<size_t>(selectedAnnotation)].bounds = finalBounds;
         annotations[static_cast<size_t>(selectedAnnotation)].fontSize = finalFontSize;
-        dirty = true;
+        document.MarkChanged();
         RebuildPreview();
         UpdateToolbarLayout();
         UpdateWindowTitle();
@@ -1880,7 +1784,7 @@ struct EditorWindow::Impl {
         PushUndoAnnotationStep();
         annotations.erase(annotations.begin() + selectedAnnotation);
         selectedAnnotation = -1;
-        dirty = true;
+        document.MarkChanged();
         RebuildPreview();
         UpdateToolbarLayout();
         UpdateWindowTitle();
@@ -2721,8 +2625,7 @@ struct EditorWindow::Impl {
         ReleaseTextEditBackground();
         annotations.clear();
         selectedAnnotation = -1;
-        undoStack.clear();
-        redoStack.clear();
+        document.Clear();
         gdipScope.reset();
     }
 };
@@ -3095,7 +2998,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
                 impl->selectedAnnotation = static_cast<int>(impl->annotations.size()) - 1;
-                impl->dirty = true;
+                impl->document.MarkChanged();
                 impl->RebuildPreview();
                 impl->UpdateToolbarLayout();
                 impl->UpdateWindowTitle();
@@ -3116,7 +3019,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
                 impl->selectedAnnotation = static_cast<int>(impl->annotations.size()) - 1;
-                impl->dirty = true;
+                impl->document.MarkChanged();
                 impl->RebuildPreview();
                 impl->UpdateToolbarLayout();
                 impl->UpdateWindowTitle();
