@@ -1013,12 +1013,6 @@ struct EditorWindow::Impl {
         const int tbH = ToolbarHeightPx();
         const int cy = tbH / 2;
 
-        for (auto& item : toolbarItems) {
-            item.rect = RECT{};
-            item.visible = false;
-            item.enabled = true;
-        }
-
         auto placeItem = [&](ToolbarItemId id, int x, int w, int h, bool enabled = true) {
             auto& item = toolbarItems[static_cast<size_t>(id)];
             item.rect = RECT{x, cy - h / 2, x + w, cy - h / 2 + h};
@@ -1026,79 +1020,107 @@ struct EditorWindow::Impl {
             item.enabled = enabled;
         };
 
-        const int marginX = Scaled(10);
-        const int toolW = Scaled(30);
-        const int toolH = Scaled(32);
-        const int toolGap = Scaled(2);
-        const int divGap = Scaled(6);
-
-        int x = marginX;
-        placeItem(ToolbarItemId::ToolView, x, toolW, toolH);
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::ToolCrop, x, toolW, toolH);
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::ToolRectangle, x, toolW, toolH);
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::ToolEllipse, x, toolW, toolH);
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::ToolText, x, toolW, toolH);
-        x += toolW + divGap;
-
-        dividerX[0] = x;
-        x += 1 + divGap;
+        // Horizontal spacing of the tool row, in DIP before scaling.
+        struct ToolbarSpacing {
+            int marginX;
+            int toolW;
+            int toolGap;
+            int divGap;
+            int styleW;
+            int swatchW;
+            int swatchGap;
+            int sizeW;
+            int sectionGap;
+        };
+        const ToolbarSpacing regular{
+            Scaled(10), Scaled(30), Scaled(2), Scaled(6), Scaled(28), Scaled(20), Scaled(2), Scaled(24), Scaled(6)};
+        // Used only when the regular row leaves no room for both save buttons (shape tools at the minimum width).
+        const ToolbarSpacing compact{
+            Scaled(8), Scaled(26), Scaled(2), Scaled(4), Scaled(24), Scaled(18), Scaled(2), Scaled(22), Scaled(4)};
 
         const bool isShapeTool = IsShapeTool();
         const bool isTextTool = currentTool == EditorTool::Text;
 
-        if (isShapeTool) {
-            const int styleW = Scaled(28);
-            const int styleH = Scaled(28);
-            placeItem(ToolbarItemId::StyleFill, x, styleW, styleH);
-            x += styleW;
-            placeItem(ToolbarItemId::StyleOutline, x, styleW, styleH);
-            x += styleW;
-            placeItem(ToolbarItemId::StyleMosaic, x, styleW, styleH);
-            x += styleW + Scaled(6);
-        }
-
-        if ((isShapeTool && !MosaicMode()) || isTextTool) {
-            const int swW = Scaled(20);
-            const int swH = Scaled(22);
-            const int swGap = Scaled(2);
-            for (int i = 0; i < 6; ++i) {
-                const auto id = static_cast<ToolbarItemId>(static_cast<int>(ToolbarItemId::Swatch0) + i);
-                placeItem(id, x, swW, swH);
-                x += swW + (i < 5 ? swGap : 0);
+        // Places the tool row and returns the left edge of the redo button.
+        const auto placeRow = [&](const ToolbarSpacing& sp) -> int {
+            for (auto& item : toolbarItems) {
+                item.rect = RECT{};
+                item.visible = false;
+                item.enabled = true;
             }
-            x += Scaled(6);
-        }
-
-        if (isShapeTool || isTextTool) {
-            const int segW = Scaled(24);
+            const int toolH = Scaled(32);
+            const int styleH = Scaled(28);
+            const int swatchH = Scaled(22);
             const int segH = Scaled(28);
-            placeItem(ToolbarItemId::SizeS, x, segW, segH);
-            x += segW;
-            placeItem(ToolbarItemId::SizeM, x, segW, segH);
-            x += segW;
-            placeItem(ToolbarItemId::SizeL, x, segW, segH);
-            x += segW + divGap;
-        }
 
-        if (isShapeTool || isTextTool) {
-            dividerX[1] = x;
-            x += 1 + divGap;
-        } else {
-            dividerX[1] = -1;
-        }
+            int x = sp.marginX;
+            placeItem(ToolbarItemId::ToolView, x, sp.toolW, toolH);
+            x += sp.toolW + sp.toolGap;
+            placeItem(ToolbarItemId::ToolCrop, x, sp.toolW, toolH);
+            x += sp.toolW + sp.toolGap;
+            placeItem(ToolbarItemId::ToolRectangle, x, sp.toolW, toolH);
+            x += sp.toolW + sp.toolGap;
+            placeItem(ToolbarItemId::ToolEllipse, x, sp.toolW, toolH);
+            x += sp.toolW + sp.toolGap;
+            placeItem(ToolbarItemId::ToolText, x, sp.toolW, toolH);
+            x += sp.toolW + sp.divGap;
 
-        placeItem(ToolbarItemId::Undo, x, toolW, toolH, !undoStack.empty());
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::Redo, x, toolW, toolH, !redoStack.empty());
+            dividerX[0] = x;
+            x += 1 + sp.divGap;
 
-        const int saveBtnW = Scaled(74);
+            if (isShapeTool) {
+                placeItem(ToolbarItemId::StyleFill, x, sp.styleW, styleH);
+                x += sp.styleW;
+                placeItem(ToolbarItemId::StyleOutline, x, sp.styleW, styleH);
+                x += sp.styleW;
+                placeItem(ToolbarItemId::StyleMosaic, x, sp.styleW, styleH);
+                x += sp.styleW + sp.sectionGap;
+            }
+
+            if ((isShapeTool && !MosaicMode()) || isTextTool) {
+                for (int i = 0; i < 6; ++i) {
+                    const auto id = static_cast<ToolbarItemId>(static_cast<int>(ToolbarItemId::Swatch0) + i);
+                    placeItem(id, x, sp.swatchW, swatchH);
+                    x += sp.swatchW + (i < 5 ? sp.swatchGap : 0);
+                }
+                x += sp.sectionGap;
+            }
+
+            if (isShapeTool || isTextTool) {
+                placeItem(ToolbarItemId::SizeS, x, sp.sizeW, segH);
+                x += sp.sizeW;
+                placeItem(ToolbarItemId::SizeM, x, sp.sizeW, segH);
+                x += sp.sizeW;
+                placeItem(ToolbarItemId::SizeL, x, sp.sizeW, segH);
+                x += sp.sizeW + sp.divGap;
+
+                dividerX[1] = x;
+                x += 1 + sp.divGap;
+            } else {
+                dividerX[1] = -1;
+            }
+
+            placeItem(ToolbarItemId::Undo, x, sp.toolW, toolH, !undoStack.empty());
+            x += sp.toolW + sp.toolGap;
+            placeItem(ToolbarItemId::Redo, x, sp.toolW, toolH, !redoStack.empty());
+            return x;
+        };
+
+        const int saveBtnW = Scaled(84);
         const int saveBtnH = Scaled(32);
         const int saveGap = Scaled(6);
-        const int rightOverwriteX = (std::max)(x + toolW + Scaled(8), clientW - marginX - saveBtnW);
+        // The regular row is kept whenever both save buttons fit to its right, so only narrow windows change.
+        int redoX = placeRow(regular);
+        const bool regularFits =
+            redoX + regular.toolW + Scaled(4) + 2 * saveBtnW + saveGap <= clientW - regular.marginX;
+        const ToolbarSpacing& spacing = regularFits ? regular : compact;
+        if (!regularFits) {
+            redoX = placeRow(compact);
+        }
+
+        const int x = redoX;
+        const int toolW = spacing.toolW;
+        const int rightOverwriteX = (std::max)(x + toolW + Scaled(8), clientW - spacing.marginX - saveBtnW);
         const int rightCopyX = rightOverwriteX - saveGap - saveBtnW;
         if (rightCopyX >= x + toolW + Scaled(4)) {
             // Save as copy is the primary (rightmost, accent) action; overwrite cannot be undone.

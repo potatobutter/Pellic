@@ -52,6 +52,10 @@ constexpr UINT kMsgCancel = WM_APP + 5;       // Esc before recording
 constexpr UINT_PTR kTimerClock = 1;
 constexpr UINT_PTR kTimerAutoStop = 2;
 constexpr UINT_PTR kTimerTopmost = 3;
+constexpr UINT_PTR kTimerMeter = 4;           // microphone gauge refresh, running only while the mic option is on
+constexpr UINT kMeterIntervalMs = 50;
+constexpr ULONGLONG kClipHoldMs = 600;        // a clipped peak keeps the gauge red for this long
+constexpr UINT kMicGainMenuBase = 1000;       // sensitivity items of the microphone menu
 
 constexpr int kBarHeightDip = 52;
 constexpr int kBarPadDip = 10;
@@ -197,6 +201,11 @@ private:
     void Finish(int exitCode);
     bool ResolveSelectedEncoder(VideoEncoderInfo& out) const;
     void ReportError(const std::wstring& text);
+    void SyncMeter();
+    void StartPreview();
+    void StopPreview();
+    void ResetMeter();
+    void TickMeter();
     RECT VirtualRect() const;
 
     HINSTANCE hInst_;
@@ -245,6 +254,17 @@ private:
     std::vector<AudioDeviceInfo> microphones_;
     bool microphonesLoaded_ = false;
 
+    // Microphone gauge: the sensitivity and the loudest sample of each block. Before recording a
+    // microphone-only capture (micPreview_) feeds it; while recording the engine's capture does.
+    MicLevelMeter meter_;
+    AudioCapture micPreview_;
+    std::thread previewThread_;
+    bool previewRunning_ = false;
+    std::wstring previewDeviceId_;  // the device the preview capture was opened for
+    int meterLit_ = 0;
+    bool meterClip_ = false;
+    ULONGLONG meterClipUntil_ = 0;
+
     static Session* s_active_;
 };
 
@@ -262,6 +282,7 @@ RECT Session::VirtualRect() const {
 void Session::LoadOptions() {
     const AppSettings settings = LoadSettings();
     options_ = settings.record;
+    meter_.SetGainPercent(options_.micGainPercent);
     // The bar, its menus and the encoder names follow the same settings.ini the tray reads (portable
     // mode and the packaged app included). Read once, so a recording that is already running keeps
     // the language it started with.
@@ -341,6 +362,7 @@ int Session::Run() {
     }
     s_active_ = nullptr;
     done_ = true;
+    StopPreview();
     if (startThread_.joinable()) startThread_.join();
     if (stopThread_.joinable()) stopThread_.join();
     if (encoderThread_.joinable()) encoderThread_.join();
@@ -397,6 +419,7 @@ void Session::ShowWindows() {
     ::ShowWindow(frame_, SW_SHOWNOACTIVATE);
     ::ShowWindow(bar_, SW_SHOWNOACTIVATE);
     ::SetTimer(bar_, kTimerTopmost, 1500, nullptr);
+    SyncMeter();
 }
 
 void Session::PositionAll() {
@@ -804,14 +827,37 @@ void DrawSpeakerIcon(Gdiplus::Graphics& g, const Gdiplus::RectF& box, const Gdip
     }
 }
 
-void DrawMicIcon(Gdiplus::Graphics& g, const Gdiplus::RectF& box, const Gdiplus::Color& color, bool on, float scale) {
+// The input level drawn inside the microphone capsule.
+struct MicGaugeView {
+    int lit = 0;  // segments lit, 0..kMicMeterSegments; 0 is silence
+    bool clip = false;
+};
+
+// Without a gauge (microphone off, GIF) the capsule is solid. With one, its outline stays and the
+// interior fills from the bottom in green, or red while clipping; silence leaves it empty.
+void DrawMicIcon(Gdiplus::Graphics& g, const Gdiplus::RectF& box, const Gdiplus::Color& color, bool on, float scale,
+                 const MicGaugeView* gauge) {
     const float cx = box.X + box.Width * 0.5f;
     const float cy = box.Y + box.Height * 0.5f;
     const float u = scale;
-    Gdiplus::SolidBrush brush(color);
     Gdiplus::GraphicsPath capsule;
     theme::AddRoundedRect(capsule, cx - 2.8f * u, cy - 8.0f * u, 5.6f * u, 10.5f * u, 2.8f * u);
-    g.FillPath(&brush, &capsule);
+    if (gauge) {
+        Gdiplus::Pen outline(color, 1.2f * u);
+        g.DrawPath(&outline, &capsule);
+        if (gauge->lit > 0) {
+            const float bottom = cy + 2.5f * u;
+            const float fillH = 10.5f * u * static_cast<float>(gauge->lit) / static_cast<float>(kMicMeterSegments);
+            const Gdiplus::GraphicsState saved = g.Save();
+            g.SetClip(&capsule);
+            Gdiplus::SolidBrush level(theme::ToGdiplusColor(gauge->clip ? theme::kDanger : theme::kSuccess));
+            g.FillRectangle(&level, cx - 2.8f * u, bottom - fillH, 5.6f * u, fillH);
+            g.Restore(saved);
+        }
+    } else {
+        Gdiplus::SolidBrush brush(color);
+        g.FillPath(&brush, &capsule);
+    }
     Gdiplus::Pen pen(color, 1.5f * u);
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
@@ -984,7 +1030,8 @@ void Session::PaintBar(HDC hdc) {
                        });
         drawIconButton(Hit::Microphone, options_.microphone, audioEnabled,
                        [&](const Gdiplus::RectF& rf, const Gdiplus::Color& c) {
-                           DrawMicIcon(g, rf, c, options_.microphone, s);
+                           const MicGaugeView gauge{meterLit_, meterClip_};
+                           DrawMicIcon(g, rf, c, options_.microphone, s, options_.microphone && !isGif ? &gauge : nullptr);
                        });
         {
             const RECT rc = rectOf(Hit::MicMenu);
@@ -1136,10 +1183,24 @@ void Session::ShowChoiceMenu(Hit hit) {
                           kBase + static_cast<UINT>(micIds.size()), d.name.c_str());
             micIds.push_back(d.id);
         }
+        // The sensitivity submenu belongs to `menu`, which destroys it; it must not be wrapped in its own handle.
+        ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        HMENU gainMenu = ::CreatePopupMenu();
+        for (int percent = kMicGainMin; percent <= kMicGainMax; percent += kMicGainStep) {
+            ::AppendMenuW(gainMenu, MF_STRING | (percent == options_.micGainPercent ? MF_CHECKED : 0u),
+                          kMicGainMenuBase + static_cast<UINT>(percent / kMicGainStep),
+                          (std::to_wstring(percent) + L"%").c_str());
+        }
+        ::AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(gainMenu), UiText(UiTextId::RecorderMicSensitivity));
+
         const int cmd = TrackMenu(menu.get(), anchor);
         if (cmd >= static_cast<int>(kBase) && cmd < static_cast<int>(kBase + micIds.size())) {
             options_.micDeviceId = micIds[static_cast<size_t>(cmd) - kBase];
             options_.microphone = true;
+        } else if (cmd >= static_cast<int>(kMicGainMenuBase) &&
+                   cmd <= static_cast<int>(kMicGainMenuBase) + kMicGainMax / kMicGainStep) {
+            options_.micGainPercent = (cmd - static_cast<int>(kMicGainMenuBase)) * kMicGainStep;
+            meter_.SetGainPercent(options_.micGainPercent);
         }
         break;
     }
@@ -1150,6 +1211,7 @@ void Session::ShowChoiceMenu(Hit hit) {
     options_.fps = NormalizeRecordFps(options_.fps);
     SaveOptions();
     PositionAll();  // the encoder chip appears or disappears with the format
+    SyncMeter();    // a device choice can switch the microphone on; GIF switches the gauge off
 }
 
 void Session::ActivateBar(Hit hit) {
@@ -1179,6 +1241,7 @@ void Session::ActivateBar(Hit hit) {
         if (phase_ == Phase::Ready && options_.format != RecordFormat::Gif) {
             options_.microphone = !options_.microphone;
             SaveOptions();
+            SyncMeter();
             InvalidateBar();
         }
         break;
@@ -1290,6 +1353,8 @@ LRESULT Session::HandleBar(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (phase_ == Phase::Recording) {
                 BeginStop();
             }
+        } else if (wParam == kTimerMeter) {
+            TickMeter();
         } else if (wParam == kTimerTopmost) {
             ::SetWindowPos(bar_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ::SetWindowPos(frame_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1369,8 +1434,11 @@ void Session::BeginRecording() {
         }
     }
     cfg.outputPath = GenerateNewVideoPath(RecordFormatExtension(options_.format));
+    cfg.micMeter = &meter_;
     SaveOptions();
 
+    // The preview capture gives the microphone back before the recording opens it.
+    StopPreview();
     phase_ = Phase::Starting;
     // From here the region is fixed: the frame stays visible but lets every click through.
     ::SetWindowLongPtrW(frame_, GWL_EXSTYLE, ::GetWindowLongPtrW(frame_, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
@@ -1416,6 +1484,7 @@ void Session::OnStarted(bool ok) {
         return;
     }
     phase_ = Phase::Ready;
+    SyncMeter();  // the bar is back to choosing, so the gauge previews the microphone again
     ::SetWindowLongPtrW(frame_, GWL_EXSTYLE, ::GetWindowLongPtrW(frame_, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
     ::InvalidateRect(frame_, nullptr, FALSE);
     ReportError(UiText(UiTextId::RecorderCannotStart));
@@ -1463,6 +1532,85 @@ void Session::OnStopped(bool ok) {
         ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
     Finish(kRecordExitFailed);
+}
+
+// The gauge runs while the microphone option is on and the format is not GIF. The preview capture
+// runs only on the choosing bar; once recording starts, the engine's capture feeds the gauge.
+void Session::SyncMeter() {
+    if (!bar_) {
+        return;
+    }
+    if (!options_.microphone || options_.format == RecordFormat::Gif) {
+        StopPreview();  // also clears the gauge
+        ::KillTimer(bar_, kTimerMeter);
+        return;
+    }
+    ::SetTimer(bar_, kTimerMeter, kMeterIntervalMs, nullptr);
+    if (phase_ == Phase::Ready) {
+        StartPreview();
+    } else {
+        StopPreview();
+    }
+}
+
+void Session::StartPreview() {
+    // A capture already open on another device must be released first, or the gauge keeps reading it.
+    if (previewRunning_ && previewDeviceId_ == options_.micDeviceId) {
+        return;
+    }
+    StopPreview();
+    previewRunning_ = true;
+    previewDeviceId_ = options_.micDeviceId;
+    AudioCaptureConfig config;
+    config.microphone = true;
+    config.microphoneId = options_.micDeviceId;
+    config.micMeter = &meter_;
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    const LONGLONG qpcStart = now.QuadPart;
+    // Opening a device can take a moment (Bluetooth headsets), so it starts beside the bar's thread.
+    previewThread_ = std::thread([this, config, qpcStart] {
+        micPreview_.Start(config, qpcStart, [](const int16_t*, uint32_t, LONGLONG) {});
+    });
+}
+
+void Session::StopPreview() {
+    if (previewRunning_) {
+        if (previewThread_.joinable()) {
+            previewThread_.join();  // Start must return before Stop may run on the same capture object
+        }
+        micPreview_.Stop();
+        previewRunning_ = false;
+    }
+    ResetMeter();
+}
+
+// A stopped or switched capture leaves its last peak and clip hold behind; drop them so the gauge starts from silence.
+void Session::ResetMeter() {
+    meter_.TakePeak();
+    meterClipUntil_ = 0;
+    if (meterLit_ != 0 || meterClip_) {
+        meterLit_ = 0;
+        meterClip_ = false;
+        InvalidateBar();
+    }
+}
+
+void Session::TickMeter() {
+    const uint32_t peak = meter_.TakePeak();
+    const ULONGLONG now = ::GetTickCount64();
+    if (MicMeterClipped(peak)) {
+        meterClipUntil_ = now + kClipHoldMs;
+    }
+    const bool clip = now < meterClipUntil_;
+    const int target = MicMeterSegments(peak);
+    // Segments rise at once and fall one per tick, so a short peak still reads on screen.
+    const int lit = target >= meterLit_ ? target : (std::max)(target, meterLit_ - 1);
+    if (lit != meterLit_ || clip != meterClip_) {
+        meterLit_ = lit;
+        meterClip_ = clip;
+        InvalidateBar();
+    }
 }
 
 void Session::Finish(int exitCode) {

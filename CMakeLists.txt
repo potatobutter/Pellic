@@ -9,7 +9,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Single source of truth for the release version. CI appends its run number as the fourth
 # component through -DPELLIC_BUILD_NUMBER=<n> (FileVersion x.y.z.n); local builds use 0.
-project(Pellic VERSION 1.0.7 LANGUAGES CXX RC)
+project(Pellic VERSION 1.0.8 LANGUAGES CXX RC)
 
 set(PELLIC_BUILD_NUMBER "0" CACHE STRING "Fourth version component (CI run number)")
 if(NOT PELLIC_BUILD_NUMBER MATCHES "^[0-9]+$")
@@ -206,6 +206,11 @@ target_link_libraries(pellic_ui_tests
     PRIVATE
         pellic_core
 )
+
+# The app embeds a Common-Controls v6 manifest (resources/app.manifest); without it the test process
+# gets comctl32 v5, which rejects the full-size TTTOOLINFOW that the editor's tooltips use.
+target_link_options(pellic_ui_tests PRIVATE
+    "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
 
 add_dependencies(pellic_ui_tests Pellic pellic_fake_probe_helper)
 

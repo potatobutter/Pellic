@@ -13,6 +13,7 @@
 #include "../tests/ci_env.h"
 #include "core/record_args.h"
 #include "core/record_options.h"
+#include "recorder/audio_capture.h"
 #include "recorder/encoder_enum.h"
 #include "recorder/media_probe.h"
 #include "recorder/mf_scope.h"
@@ -296,9 +297,34 @@ void TestRecorderProcess() {
     }
 }
 
+// Microphone sensitivity and the gauge rules: pure functions, so they run without a device.
+void TestMicMeter() {
+    Check(pellic::ClampMicGainPercent(-1) == 0 && pellic::ClampMicGainPercent(300) == 300,
+          "sensitivity stays within 0-300 %");
+    Check(pellic::ScaleMicSample(10000, 100) == 10000, "100 % leaves a sample unchanged");
+    Check(pellic::ScaleMicSample(10000, 300) == 30000, "300 % triples a sample without clamping");
+    Check(pellic::ScaleMicSample(-20000, 300) == -60000, "negative samples scale symmetrically");
+    Check(pellic::ScaleMicSample(10000, 0) == 0, "0 % mutes the microphone");
+    Check(pellic::MicMeterSegments(0) == 0 && pellic::MicMeterSegments(183) == 0, "silence lights no segment");
+    Check(pellic::MicMeterSegments(184) == 1, "the quietest threshold lights one segment");
+    Check(pellic::MicMeterSegments(11627) == pellic::kMicMeterSegments, "a peak near -9 dBFS lights every segment");
+    Check(!pellic::MicMeterClipped(32766) && pellic::MicMeterClipped(32767), "full scale counts as clipping");
+
+    pellic::MicLevelMeter meter;
+    Check(meter.GainPercent() == 100, "the meter starts at 100 %");
+    meter.SetGainPercent(450);
+    Check(meter.GainPercent() == 300, "the meter clamps sensitivity");
+    meter.NotePeak(100);
+    meter.NotePeak(5000);
+    meter.NotePeak(200);
+    Check(meter.TakePeak() == 5000, "TakePeak returns the largest peak since the last call");
+    Check(meter.TakePeak() == 0, "TakePeak resets after it is read");
+}
+
 }  // namespace
 
 int main() {
+    TestMicMeter();
     TestEncoderEnumeration();
     // PELLIC_FORCE_REC_TESTS=1 runs them on a session whose input desktop is unavailable (the
     // pipeline then records whatever the fallback capture returns).

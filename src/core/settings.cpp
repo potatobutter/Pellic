@@ -577,6 +577,10 @@ AppSettings LoadSettings() {
             }
         } else if (key == "rec_mic_device") {
             settings.record.micDeviceId = Utf8ToWide(val);
+        } else if (key == "rec_mic_gain") {
+            if (const auto parsed = ParseIntValue(val)) {
+                settings.record.micGainPercent = ClampMicGainPercent(*parsed);
+            }
         } else {
             for (int i = 0; i < kHotkeyActionCount; ++i) {
                 const HotkeyAction action = HotkeyActionAt(i);
@@ -666,6 +670,8 @@ bool SaveSettings(const AppSettings& settings) {
     payload += settings.record.microphone ? "1" : "0";
     payload += "\r\nrec_mic_device=";
     payload += WideToUtf8(settings.record.micDeviceId);
+    payload += "\r\nrec_mic_gain=";
+    payload += std::to_string(ClampMicGainPercent(settings.record.micGainPercent));
     payload += "\r\n";
 
     const std::wstring tmpPath = path + L".tmp";

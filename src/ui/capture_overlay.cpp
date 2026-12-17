@@ -858,9 +858,17 @@ bool CaptureOverlay::Start(
     if (initialCursorOverrideForTest_) {
         initialPt = *initialCursorOverrideForTest_;
         initialCursorOverrideForTest_.reset();
-    } else if (!::GetCursorPos(&initialPt)) {
+        // Synthetic point: no baseline here; ArmRevealTimers takes the real cursor as its own.
+        hasLastPolledCursor_ = false;
+    } else if (::GetCursorPos(&initialPt)) {
+        // The real cursor the first query below is issued for: ArmRevealTimers follows
+        // any physical move from here instead of missing it.
+        lastPolledCursor_ = initialPt;
+        hasLastPolledCursor_ = true;
+    } else {
         initialPt.x = virtualRect_.left + vw / 2;
         initialPt.y = virtualRect_.top + vh / 2;
+        hasLastPolledCursor_ = false;
     }
     cursorScreenPt_ = ClampScreenPoint(initialPt);
 
@@ -1070,12 +1078,15 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_TIMER:
             if (wParam == kTimerRevealCap) {
+                // A Win32 timer repeats until KillTimer: clearing the flag alone would
+                // leave it firing every interval. Re-arming (TryExtendRevealCap) sets it again.
+                ::KillTimer(hwnd, kTimerRevealCap);
                 revealTimerArmed_ = false;
                 if (awaitingReveal_) {
                     // Prefer a queued preliminary/complete answer over the
                     // window level: drain pending results first (an early or
                     // partial frame reveals with its region-level prefix).
-                    while (awaitingReveal_ && ApplyElementResult()) {
+                    while (awaitingReveal_ && ApplyElementResultFollowingCursor()) {
                     }
                 }
                 if (awaitingReveal_) {
@@ -1089,7 +1100,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     // helper): show the overlay with the best chain in hand
                     // (the logical window level when nothing better landed).
                     // RevealOverlay forces the first frame.
-                    RevealOverlay(RevealReason::CapTimer);
+                    RevealAtCapExpiry();
                 }
                 return 0;
             }
@@ -1098,6 +1109,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
             if (wParam == kTimerHighlightHold) {
+                ::KillTimer(hwnd, kTimerHighlightHold);  // one-shot: stop it before the flag is cleared
                 holdTimerArmed_ = false;
                 if (highlightHold_) {
                     // Bounded wait expired with no applied answer (slow/hung helper):
@@ -1154,7 +1166,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const RECT prevHover = hoverRect_;
                 const bool prevHold = highlightHold_;
                 const bool prevAwaiting = awaitingReveal_;
-                const bool applied = ApplyElementResult();
+                const bool applied = ApplyElementResultFollowingCursor();
                 // An applied answer must repaint even when the resolved rectangle equals
                 // the logical one already held during the hold (e.g. the window level):
                 // clearing the hold changes the painted selection from nothing to that
@@ -2912,6 +2924,12 @@ void CaptureOverlay::PollCursorWhileHidden() {
         DisarmRevealTimers();
         return;
     }
+    // Re-read the cursor before the deadline decision, so the reveal judges answers
+    // against where the cursor is now rather than where the previous poll saw it.
+    FollowCursorWhileHidden();
+    if (!awaitingReveal_) {
+        return;
+    }
     // Absolute safety net behind the cap timer: the deadline is measured from capture
     // start (startedAtMs_), never from the latest re-request, so a cursor move while
     // hidden (which re-requests latest-wins in UpdateHoverAt) cannot restart the wait.
@@ -2920,40 +2938,93 @@ void CaptureOverlay::PollCursorWhileHidden() {
     // (TryExtendRevealCap); at 750 ms the cap fires regardless. While
     // extended, cursor polling below continues so a move still re-requests.
     if (startedAtMs_ != 0 && NowMs() - startedAtMs_ >= kRevealCapMs) {
-        while (awaitingReveal_ && ApplyElementResult()) {
+        while (awaitingReveal_ && ApplyElementResultFollowingCursor()) {
         }
         if (!awaitingReveal_) {
             return;
         }
         const ULONGLONG elapsedMs = NowMs() - startedAtMs_;
         if (elapsedMs >= kRevealCapExtendedMs) {
-            RevealOverlay(RevealReason::CapTimer);
+            RevealAtCapExpiry();
             return;
         }
         if (!capExtended_ && TryExtendRevealCap()) {
             // Stay hidden until the extended bound; fall through to the
             // cursor poll so moves keep re-requesting the current point.
         } else if (!capExtended_) {
-            RevealOverlay(RevealReason::CapTimer);
+            RevealAtCapExpiry();
             return;
         }
+    }
+    FollowCursorWhileHidden();
+}
+
+void CaptureOverlay::FollowCursorWhileHidden() {
+    if (!awaitingReveal_ || !active_ || finishing_ || followingCursor_) {
+        return;
     }
     POINT pt{};
     if (!::GetCursorPos(&pt)) {
         return;
     }
-    // Only react to a real physical move since the last poll. Comparing against the
+    if (!hasLastPolledCursor_) {
+        // No baseline yet (a synthetic start point and no real read since): record the
+        // real cursor without treating it as a move, so a synthesized position stays.
+        lastPolledCursor_ = pt;
+        hasLastPolledCursor_ = true;
+        return;
+    }
+    // Only react to a real physical move since the last read. Comparing against the
     // hover point instead would fight synthesized moves (tests drive the overlay with
     // SendMessage while the hardware cursor stays put).
-    if (hasLastPolledCursor_ && pt.x == lastPolledCursor_.x && pt.y == lastPolledCursor_.y) {
+    if (pt.x == lastPolledCursor_.x && pt.y == lastPolledCursor_.y) {
         return;
     }
     lastPolledCursor_ = pt;
-    hasLastPolledCursor_ = true;
     cursorScreenPt_ = ClampScreenPoint(pt);
     // Re-resolves the point and re-requests beyond the stale slack; a final target
-    // (desktop/taskbar) reveals immediately, a probed window stays hidden.
+    // (desktop/taskbar) reveals immediately, a probed window stays hidden. The guard
+    // keeps a nested follow (from a reveal or hold inside UpdateHoverAt) from re-entering.
+    followingCursor_ = true;
     UpdateHoverAt(cursorScreenPt_);
+    followingCursor_ = false;
+}
+
+bool CaptureOverlay::ApplyElementResultFollowingCursor() {
+    // While hidden, re-read the cursor before judging the answer: a result for a point the
+    // cursor has already left is then rejected by ApplyProbeResult instead of revealed.
+    FollowCursorWhileHidden();
+    return ApplyElementResult();
+}
+
+void CaptureOverlay::PreferCurrentFrameWhileHidden() {
+    if (!awaitingReveal_ || chain_.empty()) {
+        return;
+    }
+    const RECT shown = RectForLevelsUp(chain_, levelsUp_);
+    if (::PtInRect(&shown, cursorScreenPt_) != FALSE) {
+        return;  // the level in hand still holds the cursor
+    }
+    // The chain in hand answers an earlier point the cursor has left. Drop it so
+    // UpdateHoverAt takes the window (or display) frame at the current cursor and
+    // re-requests the element answer for that point, instead of revealing the stale element.
+    chain_.clear();
+    chainHwnd_ = nullptr;
+    chainFromInterim_ = false;
+    preliminaryApplied_ = false;
+    snapshot_ = ElementSnapshot{};
+    snapshotHwnd_ = nullptr;
+    chainHasDisplay_ = false;
+    levelsUp_ = 0;
+    UpdateHoverAt(cursorScreenPt_);
+}
+
+void CaptureOverlay::RevealAtCapExpiry() {
+    PreferCurrentFrameWhileHidden();
+    // The frame resolution may already have revealed the overlay (a final target).
+    if (awaitingReveal_) {
+        RevealOverlay(RevealReason::CapTimer);
+    }
 }
 
 bool CaptureOverlay::TryExtendRevealCap() {
@@ -2982,10 +3053,19 @@ void CaptureOverlay::ArmRevealTimers() {
     if (!hwnd_) {
         return;
     }
-    POINT pt{};
-    if (::GetCursorPos(&pt)) {
-        lastPolledCursor_ = pt;
-        hasLastPolledCursor_ = true;
+    if (hasLastPolledCursor_) {
+        // Start's baseline is the real cursor the first query was issued for: a move since
+        // then (before the timers exist) is followed now instead of being taken as the baseline.
+        FollowCursorWhileHidden();
+        if (!awaitingReveal_) {
+            return;  // the follow revealed the overlay: no timers are needed
+        }
+    } else {
+        POINT pt{};
+        if (::GetCursorPos(&pt)) {
+            lastPolledCursor_ = pt;
+            hasLastPolledCursor_ = true;
+        }
     }
     if (::SetTimer(hwnd_, kTimerRevealCap, kRevealCapMs, nullptr) != 0) {
         revealTimerArmed_ = true;

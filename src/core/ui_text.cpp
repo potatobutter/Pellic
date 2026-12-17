@@ -27,6 +27,7 @@ constexpr UiTextEntry kUiTextTable[] = {
 
     {UiTextId::RecorderSourceResolution, L"ソース", L"Source"},
     {UiTextId::RecorderDefaultDevice, L"既定のデバイス", L"Default device"},
+    {UiTextId::RecorderMicSensitivity, L"感度", L"Sensitivity"},
     {UiTextId::RecorderNoEncoder, L"エンコーダーがありません", L"No encoder available"},
     {UiTextId::RecorderCannotStart, L"録画を開始できません", L"Could not start recording"},
     {UiTextId::EncoderSoftware, L"ソフトウェア", L"Software"},

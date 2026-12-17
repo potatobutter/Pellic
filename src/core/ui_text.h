@@ -23,6 +23,7 @@ enum class UiTextId : int {
 
     RecorderSourceResolution,
     RecorderDefaultDevice,
+    RecorderMicSensitivity,
     RecorderNoEncoder,
     RecorderCannotStart,
     EncoderSoftware,
