@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/bar_placement.h"
@@ -202,6 +203,7 @@ private:
     void Finish(int exitCode);
     bool ResolveSelectedEncoder(VideoEncoderInfo& out) const;
     void ReportError(const std::wstring& text);
+    void ShowRecordingError(std::wstring error) const;
     void SyncMeter();
     void StartPreview();
     void StopPreview();
@@ -245,9 +247,11 @@ private:
 
     Phase phase_ = Phase::Ready;
     int exitCode_ = kRecordExitCancelled;
-    bool done_ = false;
+    std::atomic<bool> done_{false};
     std::wstring savedPath_;
 
+    // Both the preview and a still-running engine may use this until their last audio thread joins.
+    MicLevelMeter meter_;
     RecorderEngine engine_;
     std::thread startThread_;
     std::thread stopThread_;
@@ -262,7 +266,6 @@ private:
 
     // Microphone gauge: the sensitivity and the loudest sample of each block. Before recording a
     // microphone-only capture (micPreview_) feeds it; while recording the engine's capture does.
-    MicLevelMeter meter_;
     AudioCapture micPreview_;
     std::thread previewThread_;
     bool previewRunning_ = false;
@@ -328,6 +331,11 @@ int Session::Run() {
     }
     toggleMsg_ = ::RegisterWindowMessageW(kRecordToggleMessageName);
 
+    // Publish the bar handle before the discovery thread can post its result.
+    if (!CreateWindows()) {
+        return kRecordExitFailed;
+    }
+
     // Encoder discovery loads Media Foundation; it runs beside the UI and finishes long before
     // anyone presses record.
     encoderThread_ = std::thread([this] {
@@ -341,14 +349,6 @@ int Session::Run() {
             ::PostMessageW(bar_, kMsgEncoders, 0, 0);
         }
     });
-
-    if (!CreateWindows()) {
-        watchdog_.Stop();
-        if (encoderThread_.joinable()) {
-            encoderThread_.join();
-        }
-        return kRecordExitFailed;
-    }
 
     s_active_ = this;
     escHook_ = ::SetWindowsHookExW(WH_KEYBOARD_LL, &Session::EscHookProc, hInst_, 0);
@@ -1424,7 +1424,7 @@ LRESULT CALLBACK Session::EscHookProc(int code, WPARAM wParam, LPARAM lParam) {
 // recording lifecycle
 
 void Session::BeginRecording() {
-    if (phase_ != Phase::Ready) {
+    if (done_ || phase_ != Phase::Ready) {
         return;
     }
     if (!watchdog_.Start()) return;
@@ -1502,6 +1502,20 @@ void Session::OnStarted(bool ok) {
     ::SetWindowLongPtrW(frame_, GWL_EXSTYLE, ::GetWindowLongPtrW(frame_, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
     ::InvalidateRect(frame_, nullptr, FALSE);
     ReportError(UiText(UiTextId::RecorderCannotStart));
+    ShowRecordingError(std::move(error));
+}
+
+void Session::ShowRecordingError(std::wstring error) const {
+    // Add the local path only to the dialog, after logging the diagnostic.
+    if (const auto pending = engine_.PendingPath(); !pending.empty()) {
+        error += L"\n\n";
+        error += UiText(UiTextId::RecorderUnfinishedFile);
+        error += L"\n" + pending;
+        if (::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_YESNO | MB_ICONERROR | MB_TOPMOST) == IDYES) {
+            OpenFolderInExplorer({}, pending);
+        }
+        return;
+    }
     if (!error.empty()) {
         ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
@@ -1543,9 +1557,7 @@ void Session::OnStopped(bool ok) {
         error = workerError_;
     }
     LogError(L"record", L"recording could not be finished: " + (error.empty() ? std::wstring(L"no details") : error));
-    if (!args_.autoStart && !error.empty()) {
-        ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
-    }
+    if (!args_.autoStart) ShowRecordingError(std::move(error));
     Finish(kRecordExitFailed);
 }
 

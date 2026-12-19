@@ -26,6 +26,8 @@ enum class UiTextId : int {
     RecorderMicSensitivity,
     RecorderNoEncoder,
     RecorderCannotStart,
+    RecorderUnfinishedFile,
+    RecorderTimedOut,
     EncoderSoftware,
 
     EditorColorRed,

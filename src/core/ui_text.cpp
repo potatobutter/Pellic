@@ -30,6 +30,10 @@ constexpr UiTextEntry kUiTextTable[] = {
     {UiTextId::RecorderMicSensitivity, L"感度", L"Sensitivity"},
     {UiTextId::RecorderNoEncoder, L"エンコーダーがありません", L"No encoder available"},
     {UiTextId::RecorderCannotStart, L"録画を開始できません", L"Could not start recording"},
+    {UiTextId::RecorderUnfinishedFile, L"未完成の録画は再生できない場合があります。保存場所を開きますか？",
+        L"The unfinished recording may not play. Show it in File Explorer?"},
+    {UiTextId::RecorderTimedOut, L"録画がタイムアウトしました。未完成のファイルは「ビデオ」の Pellic\\.pending で確認できます。",
+        L"Recording timed out. Check Pellic\\.pending in your Videos folder for unfinished files."},
     {UiTextId::EncoderSoftware, L"ソフトウェア", L"Software"},
 
     {UiTextId::EditorColorRed, L"赤", L"Red"},

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -415,10 +416,8 @@ void RecorderEngine::Impl::Run() {
 RecorderEngine::RecorderEngine() : impl_(std::make_unique<Impl>()) {}
 
 RecorderEngine::~RecorderEngine() {
-    std::wstring ignored;
-    if (impl_->worker.joinable()) {
-        Stop(&ignored);
-    }
+    // Losing the session (e.g. WM_QUIT during recording) is not a request to save.
+    if (impl_->worker.joinable()) StopInternal(nullptr, false);
 }
 
 bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
@@ -437,6 +436,7 @@ bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
     s.finishOk = false;
     s.finishError.clear();
     s.publishedPath.clear();
+    s.output = RecordingOutput{};
     s.audioQueue.Clear();
     s.audioOverflow = false;
     s.stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -460,6 +460,10 @@ bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
 }
 
 bool RecorderEngine::Stop(std::wstring* error) {
+    return StopInternal(error, true);
+}
+
+bool RecorderEngine::StopInternal(std::wstring* error, bool publish) {
     Impl& s = *impl_;
     if (!s.worker.joinable()) {
         return s.finishOk;
@@ -482,6 +486,7 @@ bool RecorderEngine::Stop(std::wstring* error) {
         s.finishOk = false;
         s.finishError = L"recording stop deadline exceeded";
     }
+    if (!publish) return false;
     if (s.finishOk && s.publishedPath.empty()) {
         s.finishOk = s.output.Publish(s.finishError);
         if (s.finishOk) s.publishedPath = s.config.outputPath;
@@ -510,6 +515,15 @@ RecorderStats RecorderEngine::Stats() const {
 
 const std::wstring& RecorderEngine::OutputPath() const noexcept {
     return impl_->publishedPath;
+}
+
+std::wstring RecorderEngine::PendingPath() const {
+    const Impl& s = *impl_;
+    if (s.worker.joinable() || s.finishOk) return {};
+    const auto& path = s.output.WorkingPath();
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec)) return {};
+    return path.wstring();
 }
 
 }  // namespace pellic

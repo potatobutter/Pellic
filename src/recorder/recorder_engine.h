@@ -63,8 +63,11 @@ public:
     LONGLONG ElapsedMs() const noexcept;
     RecorderStats Stats() const;
     const std::wstring& OutputPath() const noexcept;
+    // After a failed Start/Stop only. Never send this path to the gallery or the log.
+    std::wstring PendingPath() const;
 
 private:
+    bool StopInternal(std::wstring* error, bool publish);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

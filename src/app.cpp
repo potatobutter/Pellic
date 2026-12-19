@@ -1219,13 +1219,26 @@ void PellicApp::OnRecordSessionExited(DWORD pid, DWORD exitCode) {
 
     const std::wstring savedPath = std::move(recordResultPath_);
     recordResultPath_.clear();
-    if (exitCode != 0 && exitCode != 2) {  // 0 saved, 2 cancelled (src/recorder/session_ui.h)
+    if (exitCode != kRecordExitSaved && exitCode != kRecordExitCancelled) {
         LogError(L"record", L"recorder process ended with exit code " + FormatErrorCode(exitCode));
     }
     if (shuttingDown_) {
         return;
     }
-    if (exitCode == 0 && ShouldShowGalleryAfterCapture()) {
+    // A timed-out helper cannot show its own error dialog. Keep the tray responsive
+    // even when the recording drive is unavailable.
+    if (exitCode == kRecordExitTimedOut && trayIconAdded_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = kTrayIconId;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_WARNING;
+        ::wcscpy_s(nid.szInfoTitle, L"Pellic");
+        ::wcscpy_s(nid.szInfo, UiText(UiTextId::RecorderTimedOut));
+        ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    if (exitCode == kRecordExitSaved && ShouldShowGalleryAfterCapture()) {
         gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
     } else {
         MaybeTrimIdleMemory();

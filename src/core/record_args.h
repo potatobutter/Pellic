@@ -10,6 +10,12 @@
 
 namespace pellic {
 
+// Recorder process results shared by the helper and its tray process wait.
+inline constexpr int kRecordExitSaved = 0;
+inline constexpr int kRecordExitFailed = 1;
+inline constexpr int kRecordExitCancelled = 2;
+inline constexpr int kRecordExitTimedOut = 3;
+
 // Which selection the session starts from. Region comes from the capture overlay; the display
 // presets pre-set the rectangle (the user can still resize it before recording).
 enum class RecordPreset : int {
