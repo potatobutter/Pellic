@@ -5990,6 +5990,101 @@ float MeasureTextPx(HDC dc, const wchar_t* text, float scale, int dipSize, int w
     return bounds.Width;
 }
 
+// Rectangles of the editor toolbar items that are shown. They are read from the toolbar's tooltip
+// control, which holds the same rects the toolbar paints and hit-tests with.
+std::vector<RECT> VisibleToolbarRectsForTest(HWND editorHwnd) {
+    std::vector<RECT> rects;
+    for (HWND tip = nullptr; (tip = ::FindWindowExW(nullptr, tip, TOOLTIPS_CLASSW, nullptr)) != nullptr;) {
+        if (::GetParent(tip) != editorHwnd) {
+            continue;
+        }
+        const LRESULT count = ::SendMessageW(tip, TTM_GETTOOLCOUNT, 0, 0);
+        for (LRESULT i = 0; i < count; ++i) {
+            TTTOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd = editorHwnd;
+            ti.uId = static_cast<UINT_PTR>(i);
+            if (::SendMessageW(tip, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&ti)) != 0 &&
+                ti.rect.right > ti.rect.left) {
+                rects.push_back(ti.rect);
+            }
+        }
+        break;
+    }
+    return rects;
+}
+
+// Shape tool in fill style (the widest toolbar row). At the minimum window width (700 DIP outer) both
+// 84 DIP save buttons must stay inside the client area and clear of the tool row; at a wide width the
+// regular 10 DIP side margin and 6 DIP gap between the save buttons must hold.
+void TestEditorSaveButtonsFitMinWidth(HINSTANCE hInst, const std::vector<std::wstring>& seededPaths) {
+    std::printf("Running TestEditorSaveButtonsFitMinWidth...\n");
+    pellic::EditorWindow editor;
+    pellic::EditorCallbacks cb;
+    ASSERT_TRUE(editor.Open(hInst, nullptr, seededPaths[0], cb));
+    ASSERT_TRUE(editor.IsOpen());
+    HWND hwnd = editor.Handle();
+    ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+    PumpMessages(60);
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+    ::SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);  // Rectangle tool, fill style (not mosaic)
+    PumpMessages(20);
+
+    // Sets the outer width and returns the resulting client width.
+    auto resizeOuter = [&](int outerW) -> int {
+        RECT wr{};
+        ::GetWindowRect(hwnd, &wr);
+        ::SetWindowPos(
+            hwnd, nullptr, 0, 0, outerW, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        PumpMessages(60);
+        RECT client{};
+        ::GetClientRect(hwnd, &client);
+        return static_cast<int>(client.right - client.left);
+    };
+
+    const int minClientW = resizeOuter(pellic::ScaleDip(700, dpi));
+    ASSERT_TRUE(minClientW <= pellic::ScaleDip(690, dpi));  // the narrow case: about 680 DIP client
+    std::vector<RECT> items = VisibleToolbarRectsForTest(hwnd);
+    ASSERT_TRUE(!items.empty());
+    std::vector<RECT> saves;
+    int rightmost = 0;
+    for (const RECT& rc : items) {
+        ASSERT_TRUE(rc.left >= 0 && rc.right <= minClientW);
+        if (rc.right - rc.left == pellic::ScaleDip(84, dpi)) {
+            saves.push_back(rc);
+        }
+        rightmost = (std::max)(rightmost, static_cast<int>(rc.right));
+    }
+    for (size_t a = 0; a < items.size(); ++a) {
+        for (size_t b = a + 1; b < items.size(); ++b) {
+            RECT overlap{};
+            ASSERT_TRUE(!::IntersectRect(&overlap, &items[a], &items[b]));
+        }
+    }
+    ASSERT_TRUE(saves.size() == 2);
+    ASSERT_TRUE(rightmost <= minClientW - pellic::ScaleDip(8, dpi));
+
+    const int wideClientW = resizeOuter(pellic::ScaleDip(900, dpi));
+    items = VisibleToolbarRectsForTest(hwnd);
+    ASSERT_TRUE(!items.empty());
+    saves.clear();
+    int leftmost = wideClientW;
+    for (const RECT& rc : items) {
+        if (rc.right - rc.left == pellic::ScaleDip(84, dpi)) {
+            saves.push_back(rc);
+        }
+        leftmost = (std::min)(leftmost, static_cast<int>(rc.left));
+    }
+    ASSERT_TRUE(saves.size() == 2);
+    std::sort(saves.begin(), saves.end(), [](const RECT& a, const RECT& b) { return a.left < b.left; });
+    ASSERT_TRUE(saves[1].right == wideClientW - pellic::ScaleDip(10, dpi));
+    ASSERT_TRUE(saves[1].left - saves[0].right == pellic::ScaleDip(6, dpi));
+    ASSERT_TRUE(leftmost == pellic::ScaleDip(10, dpi));
+
+    editor.CloseAndRelease();
+    ASSERT_TRUE(!editor.IsOpen());
+}
+
 // English is wider than Japanese, and the settings rows, the segmented control, the status pill, the
 // hotkey rows and the editor/gallery buttons all keep fixed DIP widths, so a label that overflows
 // would be clipped or ellipsised. The widths below mirror what those windows compute from
@@ -6041,9 +6136,11 @@ void TestUiTextFitsItsControls(HINSTANCE hInst) {
         {pellic::UiTextId::SettingsHotkeyRecordRegion, 234.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyRecordActiveDisplay, 234.0f, 12, FW_MEDIUM},
         {pellic::UiTextId::SettingsHotkeyRecordAllDisplays, 234.0f, 12, FW_MEDIUM},
-        // Editor: 82 DIP save buttons (11.5 DIP text, measured at 12), 68 DIP Apply / 86 DIP Cancel.
-        {pellic::UiTextId::EditorSaveOverwrite, 74.0f, 12, FW_NORMAL},
-        {pellic::UiTextId::EditorSaveCopy, 74.0f, 12, FW_BOLD},
+        // Editor: 84 DIP save buttons less 8 DIP side padding = 76 DIP for the label, 68 DIP Apply / 86 DIP Cancel.
+        // The Japanese "Overwrite" label reaches 68.6 in the wider fallback font of machines without the
+        // Japanese UI fonts (the CI image), which fits the 76 DIP label area.
+        {pellic::UiTextId::EditorSaveOverwrite, 76.0f, 12, FW_NORMAL},
+        {pellic::UiTextId::EditorSaveCopy, 76.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropApply, 60.0f, 12, FW_BOLD},
         {pellic::UiTextId::EditorCropCancel, 78.0f, 12, FW_NORMAL},
         // Gallery: 132 DIP empty-state capture button (12 DIP semibold).
@@ -6161,6 +6258,7 @@ int main() {
     }
     // A live language change with a gallery and an editor already open.
     TestLanguageFollowsOpenWindows(hInst, SeedTestJpegs(tmpDir), tmpDir);
+    TestEditorSaveButtonsFitMinWidth(hInst, SeedTestJpegs(tmpDir));
     TestUiTextFitsItsControls(hInst);
     TestGalleryThumbnailLoadTiming(hInst, tmpDir);
     TestGalleryHideWithPosterInFlight(hInst, tmpDir);

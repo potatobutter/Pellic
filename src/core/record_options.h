@@ -23,6 +23,15 @@ enum class ResolutionPreset : int {
 // Encoder choice in RecordOptions::encoder: empty = automatic (first hardware encoder, else software).
 inline constexpr wchar_t kEncoderSoftware[] = L"software";
 
+// Microphone sensitivity in percent: 100 leaves the microphone unchanged, 0 mutes it.
+inline constexpr int kMicGainMin = 0;
+inline constexpr int kMicGainMax = 300;
+inline constexpr int kMicGainDefault = 100;
+inline constexpr int kMicGainStep = 25;  // the steps offered in the session bar's menu
+
+// Clamps a value to kMicGainMin..kMicGainMax.
+int ClampMicGainPercent(int percent) noexcept;
+
 // What the session bar remembers between recordings (persisted in settings.ini).
 struct RecordOptions {
     ResolutionPreset resolution = ResolutionPreset::Source;
@@ -32,11 +41,13 @@ struct RecordOptions {
     bool systemAudio = true;
     bool microphone = false;
     std::wstring micDeviceId;           // empty = default capture endpoint
+    int micGainPercent = kMicGainDefault;  // kMicGainMin..kMicGainMax; applies to the microphone only
 
     bool operator==(const RecordOptions& other) const noexcept {
         return resolution == other.resolution && fps == other.fps && encoder == other.encoder &&
                format == other.format && systemAudio == other.systemAudio &&
-               microphone == other.microphone && micDeviceId == other.micDeviceId;
+               microphone == other.microphone && micDeviceId == other.micDeviceId &&
+               micGainPercent == other.micGainPercent;
     }
     bool operator!=(const RecordOptions& other) const noexcept { return !(*this == other); }
 };

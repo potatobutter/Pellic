@@ -162,6 +162,7 @@ void RecorderEngine::Impl::Run() {
         ac.systemAudio = config.options.systemAudio;
         ac.microphone = config.options.microphone;
         ac.microphoneId = config.options.micDeviceId;
+        ac.micMeter = config.micMeter;
         audioSources = audio.Start(ac, qpcStart, audioSink);
     }
 

@@ -25,7 +25,7 @@ While recording, media is written under `.pending` with a small receipt containi
 
 ## Microphone
 
-Pellic uses the microphone only when you turn on the microphone option for a recording, and only while that recording runs. The audio is written into the recording file on your PC and is not sent anywhere. System-audio capture records the sound your PC plays, again only into the recording, and only when enabled.
+Pellic uses the microphone only while the microphone option is on in the recording bar. Before a recording starts, Pellic reads the microphone's input level only to draw the level gauge on the bar; that level is not saved or sent. During a recording, the microphone audio is written into the recording file on your PC and is not sent anywhere. System-audio capture records the sound your PC plays, again only into the recording, and only when enabled.
 
 ## Contact
 
@@ -43,6 +43,6 @@ Pellic はデータを一切収集しません。アカウント、解析、テ�
 
 不具合の調査用に、動作ログとクラッシュダンプを `%LOCALAPPDATA%\Pellic\logs`（ポータブル版では `Pellic.exe` と同じフォルダーの `data\logs`）に保存します。ログには起動・終了・エラーなどの出来事とエラー番号（ファイル名まで）だけを書き、撮影内容、ウインドウのタイトル、フォルダー名は書きません。合計は約 2 MB までです。クラッシュダンプは Pellic が落ちたときのメモリの写しで、そのとき画面に出ていた内容の一部を含むことがあります。最新の 5 個だけを残します。どちらも送信されることはなく、不具合を報告するときにユーザーが自分で添付するためのものです（トレイメニューの「ログフォルダを開く」で開けます）。
 
-マイクは、録画でマイクの録音をオンにしたときだけ、その録画の間だけ使われます。音声は PC 上の録画ファイルに書き込まれるだけで、送信されません。
+マイクは、録画バーでマイクの録音をオンにしている間だけ使われます。録画を始める前は、入力レベルを操作バーのゲージに表示するためだけに読み取ります。その値は保存も送信もしません。録画の間は、マイクの音声が PC 上の録画ファイルに書き込まれるだけで、送信されません。
 
 お問い合わせは Pellic の GitHub リポジトリの issue からお願いします。

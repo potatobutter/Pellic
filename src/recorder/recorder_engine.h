@@ -12,12 +12,14 @@
 namespace pellic {
 
 class RecordWatchdog;
+class MicLevelMeter;  // recorder/audio_capture.h
 
 struct RecorderConfig {
     RECT region{};                  // virtual-screen pixels
     RecordOptions options;
     VideoEncoderInfo encoder;       // already resolved (ignored for GIF)
     std::wstring outputPath;        // full path; the extension matches options.format
+    MicLevelMeter* micMeter = nullptr;  // owned by the caller; receives the microphone level
     bool allowDuplication = true;   // false forces GDI capture
     RecordWatchdog* watchdog = nullptr; // helper-owned; outlives all native worker cleanup
 };

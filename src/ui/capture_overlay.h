@@ -229,6 +229,16 @@ private:
     // While hidden, polls the real cursor: a physical move re-resolves the hover point
     // so the reveal answer covers where the cursor actually is.
     void PollCursorWhileHidden();
+    // Re-reads the real cursor while hidden; a physical move since the last read re-resolves
+    // the hover point. No-op once revealed, and not re-entered from inside UpdateHoverAt.
+    void FollowCursorWhileHidden();
+    // Follows the cursor, then applies the pending element answer (stale ones are rejected).
+    bool ApplyElementResultFollowingCursor();
+    // At the cap while hidden: a level that no longer holds the cursor is replaced by the
+    // window (or display) frame at the current cursor before the reveal.
+    void PreferCurrentFrameWhileHidden();
+    // Reveals at the 500/750 ms bound with the best frame at the current cursor.
+    void RevealAtCapExpiry();
     void ArmRevealTimers();
     void DisarmRevealTimers() noexcept;
     // At the 500 ms reveal cap: extends the absolute deadline toward 750 ms
@@ -330,6 +340,7 @@ private:
     bool pollTimerArmed_ = false;
     POINT lastPolledCursor_{};
     bool hasLastPolledCursor_ = false;
+    bool followingCursor_ = false;  // set while FollowCursorWhileHidden runs UpdateHoverAt
     std::optional<POINT> initialCursorOverrideForTest_;
     // Activation grace: a WM_ACTIVATEAPP(FALSE) while the window is hidden never cancels, and
     // one within kActivationGraceMs of the window being shown re-activates it (bounded)

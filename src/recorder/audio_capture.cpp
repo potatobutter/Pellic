@@ -131,6 +131,52 @@ std::vector<AudioDeviceInfo> EnumerateMicrophones() {
     return result;
 }
 
+void MicLevelMeter::SetGainPercent(int percent) noexcept {
+    gainPercent_.store(ClampMicGainPercent(percent), std::memory_order_relaxed);
+}
+
+int MicLevelMeter::GainPercent() const noexcept {
+    return gainPercent_.load(std::memory_order_relaxed);
+}
+
+uint32_t MicLevelMeter::TakePeak() noexcept {
+    return peak_.exchange(0, std::memory_order_relaxed);
+}
+
+void MicLevelMeter::NotePeak(uint32_t peak) noexcept {
+    uint32_t current = peak_.load(std::memory_order_relaxed);
+    while (peak > current && !peak_.compare_exchange_weak(current, peak, std::memory_order_relaxed)) {
+    }
+}
+
+namespace {
+
+// Lit-segment thresholds in 16-bit units: -45, -36, -27, -18 and -9 dBFS.
+constexpr uint32_t kMicMeterThresholds[kMicMeterSegments] = {184, 519, 1464, 4126, 11627};
+constexpr uint32_t kFullScalePeak = 32767;
+// Peaks above this are only ever compared with the thresholds, so the meter stops counting here.
+constexpr uint32_t kMicPeakCap = 65535;
+
+}  // namespace
+
+int MicMeterSegments(uint32_t peak) noexcept {
+    int lit = 0;
+    for (const uint32_t threshold : kMicMeterThresholds) {
+        if (peak >= threshold) {
+            ++lit;
+        }
+    }
+    return lit;
+}
+
+bool MicMeterClipped(uint32_t peak) noexcept {
+    return peak >= kFullScalePeak;
+}
+
+int32_t ScaleMicSample(int16_t sample, int gainPercent) noexcept {
+    return static_cast<int32_t>(sample) * ClampMicGainPercent(gainPercent) / 100;
+}
+
 struct AudioCapture::Impl {
     std::thread thread;
     std::atomic<bool> stop{false};
@@ -211,19 +257,31 @@ struct AudioCapture::Impl {
             if (need > 0) {
                 const size_t frames = static_cast<size_t>(need);
                 out.assign(frames * 2, 0);
-                auto mixIn = [&](Source& src) {
+                // Sensitivity applies to the microphone only; the system-audio path is untouched.
+                const int micGain = config.micMeter ? config.micMeter->GainPercent() : kMicGainDefault;
+                uint32_t micPeak = 0;
+                auto mixIn = [&](Source& src, bool isMic) {
                     if (!src.active) {
                         return;
                     }
                     const size_t take = (std::min)(frames * 2, src.fifo.size());
                     for (size_t i = 0; i < take; ++i) {
-                        const int mixed = static_cast<int>(out[i]) + static_cast<int>(src.fifo[i]);
+                        int32_t value = src.fifo[i];
+                        if (isMic) {
+                            value = ScaleMicSample(src.fifo[i], micGain);
+                            const uint32_t magnitude = static_cast<uint32_t>(value < 0 ? -value : value);
+                            micPeak = (std::max)(micPeak, (std::min)(magnitude, kMicPeakCap));
+                        }
+                        const int mixed = static_cast<int>(out[i]) + (std::clamp)(value, -32768, 32767);
                         out[i] = static_cast<int16_t>((std::clamp)(mixed, -32768, 32767));
                     }
                     src.fifo.erase(src.fifo.begin(), src.fifo.begin() + static_cast<std::ptrdiff_t>(take));
                 };
-                mixIn(system);
-                mixIn(mic);
+                mixIn(system, false);
+                mixIn(mic, true);
+                if (config.micMeter && mic.active) {
+                    config.micMeter->NotePeak(micPeak);
+                }
                 const LONGLONG ts = static_cast<LONGLONG>(produced * 10000000ull / kRate);
                 sink(out.data(), static_cast<uint32_t>(frames), ts);
                 produced += frames;

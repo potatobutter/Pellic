@@ -3302,9 +3302,13 @@ public:
                 // concurrently. Discarding a completed read's bytes would
                 // desynchronize the frame stream (the next header would be
                 // misaligned and rejected as malformed, losing the frame).
+                // The wait for the cancelled operation must not be bounded: tmp, ov
+                // and ev are locals the pending read still writes into, so this
+                // function may not return (or close ev) until the kernel has
+                // completed it. A slow cancel only delays this worker; Stop() closes
+                // the pipe, which also completes the read.
                 ::CancelIoEx(handle_, &ov);
-                if (::WaitForSingleObject(ev, 100) == WAIT_OBJECT_0 &&
-                    ::GetOverlappedResult(handle_, &ov, &got, FALSE) && got > 0) {
+                if (::GetOverlappedResult(handle_, &ov, &got, TRUE) && got > 0) {
                     buffer_.insert(buffer_.end(), tmp, tmp + got);
                     appended = true;
                 }

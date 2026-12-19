@@ -2,11 +2,14 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "core/record_options.h"
 
 namespace pellic {
 
@@ -19,10 +22,36 @@ struct AudioDeviceInfo {
 // the default endpoint).
 std::vector<AudioDeviceInfo> EnumerateMicrophones();
 
+// Shared by the microphone capture thread and the session bar. The bar sets the sensitivity; the
+// capture thread reports the loudest microphone sample (after sensitivity) of each block, and the
+// bar takes that peak on its own timer. Both sides use relaxed atomics, so neither waits for the other.
+class MicLevelMeter {
+public:
+    void SetGainPercent(int percent) noexcept;
+    int GainPercent() const noexcept;
+
+    // Largest post-sensitivity magnitude since the previous call (0 = nothing captured).
+    uint32_t TakePeak() noexcept;
+    void NotePeak(uint32_t peak) noexcept;
+
+private:
+    std::atomic<int> gainPercent_{kMicGainDefault};
+    std::atomic<uint32_t> peak_{0};
+};
+
+// Segments lit on the microphone gauge, 0..kMicMeterSegments, from a peak in 16-bit units.
+inline constexpr int kMicMeterSegments = 5;
+int MicMeterSegments(uint32_t peak) noexcept;
+// True when the peak reaches full scale, i.e. the sensitivity pushes the sample into clipping.
+bool MicMeterClipped(uint32_t peak) noexcept;
+// sample * gainPercent / 100 without clamping, so the meter can see the overshoot.
+int32_t ScaleMicSample(int16_t sample, int gainPercent) noexcept;
+
 struct AudioCaptureConfig {
     bool systemAudio = false;         // WASAPI loopback of the default render endpoint
     bool microphone = false;
     std::wstring microphoneId;        // empty = default capture endpoint
+    MicLevelMeter* micMeter = nullptr;  // optional: sensitivity in, level out (microphone only)
 };
 
 // Captures system audio and/or a microphone through WASAPI (shared mode, the audio engine

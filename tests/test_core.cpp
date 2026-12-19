@@ -1709,11 +1709,13 @@ void TestRecordSettingsAndHotkeysPersistence() {
     custom.record.systemAudio = false;
     custom.record.microphone = true;
     custom.record.micDeviceId = L"{0.0.1.00000000}.{abcd-1234}";
+    custom.record.micGainPercent = 275;
     ASSERT_TRUE(pellic::SaveSettings(custom));
 
     const pellic::AppSettings loaded = pellic::LoadSettings();
     ASSERT_TRUE(loaded.hotkeys == custom.hotkeys);
     ASSERT_TRUE(loaded.record == custom.record);
+    ASSERT_EQ(loaded.record.micGainPercent, 275);
 
     // An ini edited by hand into a conflicting or invalid state is repaired on load.
     {
@@ -1723,10 +1725,12 @@ void TestRecordSettingsAndHotkeysPersistence() {
                "hotkey_record_region=A\r\n"
                "rec_fps=44\r\n"
                "rec_resolution=bogus\r\n"
-               "rec_format=gif\r\n";
+               "rec_format=gif\r\n"
+               "rec_mic_gain=999\r\n";
     }
     const pellic::AppSettings repaired = pellic::LoadSettings();
     ASSERT_TRUE(!repaired.hotkeys.HasDuplicates());
+    ASSERT_EQ(repaired.record.micGainPercent, 300);
     ASSERT_EQ(repaired.hotkeys[pellic::HotkeyAction::RecordRegion], pellic::DefaultHotkey(pellic::HotkeyAction::RecordRegion));
     ASSERT_EQ(repaired.record.fps, 30);  // 44 snaps to 30
     ASSERT_TRUE(repaired.record.resolution == pellic::ResolutionPreset::Source);
@@ -1886,6 +1890,13 @@ void TestRecordOptionsAndArgs() {
     ASSERT_EQ(pellic::NormalizeRecordFps(59), 60);
     ASSERT_EQ(pellic::EffectiveRecordFps(RecordFormat::Gif, 60), 15);
     ASSERT_EQ(pellic::EffectiveRecordFps(RecordFormat::Mp4H264, 60), 60);
+
+    // Microphone sensitivity is clamped to 0..300 %, and 100 % is the default.
+    static_assert(pellic::kMicGainDefault == 100, "100 % is the default microphone sensitivity");
+    ASSERT_EQ(pellic::ClampMicGainPercent(-5), 0);
+    ASSERT_EQ(pellic::ClampMicGainPercent(137), 137);
+    ASSERT_EQ(pellic::ClampMicGainPercent(301), 300);
+    ASSERT_EQ(pellic::RecordOptions{}.micGainPercent, 100);
 
     ResolutionPreset preset{};
     ASSERT_TRUE(pellic::ParseResolutionPreset(pellic::ResolutionPresetIniValue(ResolutionPreset::P480), preset) &&

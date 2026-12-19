@@ -54,6 +54,10 @@ int EffectiveRecordFps(RecordFormat format, int fps) noexcept {
     return format == RecordFormat::Gif ? (std::min)(normalized, 15) : normalized;
 }
 
+int ClampMicGainPercent(int percent) noexcept {
+    return (std::clamp)(percent, kMicGainMin, kMicGainMax);
+}
+
 std::pair<int, int> ComputeOutputSize(int srcWidth, int srcHeight, ResolutionPreset preset, RecordFormat format) noexcept {
     srcWidth = (std::max)(srcWidth, 2);
     srcHeight = (std::max)(srcHeight, 2);
