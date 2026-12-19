@@ -9,7 +9,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Single source of truth for the release version. CI appends its run number as the fourth
 # component through -DPELLIC_BUILD_NUMBER=<n> (FileVersion x.y.z.n); local builds use 0.
-project(Pellic VERSION 1.0.8 LANGUAGES CXX RC)
+project(Pellic VERSION 1.0.9 LANGUAGES CXX RC)
 
 set(PELLIC_BUILD_NUMBER "0" CACHE STRING "Fourth version component (CI run number)")
 if(NOT PELLIC_BUILD_NUMBER MATCHES "^[0-9]+$")
@@ -29,6 +29,7 @@ add_library(pellic_core STATIC
     src/core/bar_placement.cpp
     src/core/element_probe.cpp
     src/core/element_snap.cpp
+    src/core/file_drop.cpp
     src/core/gdiplus_scope.cpp
     src/core/guide_color.cpp
     src/core/hotkeys.cpp

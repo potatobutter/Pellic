@@ -46,7 +46,8 @@ public:
     // Pixelates localRect in blockSize cells. With ellipse, only pixels inside the ellipse
     // inscribed in localRect change, and each cell averages only those pixels.
     void ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse = false);
-    bool CopyToClipboard(HWND owner = nullptr) const;
+    // A saved screenshot can also be pasted as a file. A failed file copy leaves the DIB available.
+    bool CopyToClipboard(HWND owner = nullptr, const std::wstring& savedPath = {}) const;
 
     HBITMAP Bitmap() const noexcept { return bitmap_.get(); }
     uint8_t* Pixels() noexcept { return pixels_; }

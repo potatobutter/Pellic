@@ -73,6 +73,7 @@ inline void CloseMenu(HMENU h) noexcept { ::DestroyMenu(h); }
 }  // namespace detail
 
 using UniqueHBitmap = UniqueHandle<HBITMAP, detail::CloseBitmap>;
+using UniqueHGlobal = UniqueHandle<HGLOBAL, ::GlobalFree>;
 using UniqueHDC = UniqueHandle<HDC, detail::CloseDC>;
 using UniqueHRgn = UniqueHandle<HRGN, detail::CloseRgn>;
 using UniqueHIcon = UniqueHandle<HICON, detail::CloseIcon>;

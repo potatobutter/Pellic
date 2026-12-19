@@ -34,7 +34,7 @@ When Pellic is idle in the system tray:
    - Crop `ImageBuffer` to the selected rect (clamped to virtual desktop bounds).
    - Destroy `CaptureOverlay` and free the full-screen `ImageBuffer` immediately.
    - Save to `%USERPROFILE%\Pictures\Pellic\Pellic_YYYYMMDD_HHMMSS.jpg` as JPEG (quality 92) by default, or as lossless PNG (`.png`) when the `image_format=png` setting is on (collision-safe `_01`, `_02` suffix; the extension always matches the format in `settings.ini`).
-   - Copy cropped image to clipboard as `CF_DIB` (standard 24bpp or 32bpp `BI_RGB` DIB compatible with browsers, Discord, Slack, Office, Paint).
+   - Publish the original pixels as a 24bpp `BI_RGB` `CF_DIB` first. If saving succeeded, add the saved path as Unicode `CF_HDROP` for File Explorer before closing the clipboard. The image remains available if saving or adding the file fails. The file reference is valid while the saved file stays at that path.
    - Show / refresh `GalleryWindow` docked at the bottom-right work area of the active/primary monitor with auto-hide timer (default 7 seconds, paused while hovering, focused, dragging, or pinned). With `gallery_auto_show=0` the gallery is not opened after a capture (an already-open one is only refreshed in place); the new file still appears the next time the gallery is opened manually.
 
 #### 3.1.1 Element snapping (`src/core/element_snap.*`, `src/core/element_probe.*`)
@@ -143,7 +143,7 @@ When Pellic is idle in the system tray:
   - `bool SaveAsPng(const std::wstring& path) const;` and `bool SaveAs(const std::wstring& path, ImageFormat format) const;` (JPEG 92 or lossless PNG; both write a temp file then rename, like `SaveAsJpeg`)
   - `ImageBuffer Crop(const RECT& localRect) const;`
   - `void ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse = false);`
-  - `bool CopyToClipboard(HWND owner = nullptr) const;`
+  - `bool CopyToClipboard(HWND owner = nullptr, const std::wstring& savedPath = {}) const;` returns true when all requested formats were published. Gallery and editor image copies omit the path.
   - `HBITMAP Bitmap() const`, `uint8_t* Pixels()`, `const uint8_t* Pixels() const`, `int Width() const`, `int Height() const`, `int Stride() const`, `bool Empty() const`.
 
 ### `src/core/thumbnail_cache.h`

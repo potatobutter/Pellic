@@ -6,7 +6,6 @@
 #include <commctrl.h>
 #include <ole2.h>
 #include <shellapi.h>
-#include <shlobj.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -16,7 +15,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <filesystem>
@@ -28,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/file_drop.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/log.h"
@@ -1286,40 +1285,15 @@ struct GalleryWindow::Impl {
 
     // Puts the files on the clipboard as a CF_HDROP file list (videos are copied as files).
     bool CopyFilesToClipboard(const std::vector<std::wstring>& paths) {
-        if (paths.empty()) {
+        auto files = CreateFileDrop(paths);
+        if (!files || !::OpenClipboard(hwnd)) {
             return false;
         }
-        size_t chars = 1;
-        for (const auto& path : paths) {
-            chars += path.size() + 1;
+        const bool ok = ::EmptyClipboard() && ::SetClipboardData(CF_HDROP, files.get());
+        if (ok) {
+            files.release();
         }
-        const size_t bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
-        HGLOBAL mem = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
-        if (!mem) {
-            return false;
-        }
-        auto* drop = static_cast<DROPFILES*>(::GlobalLock(mem));
-        if (!drop) {
-            ::GlobalFree(mem);
-            return false;
-        }
-        drop->pFiles = sizeof(DROPFILES);
-        drop->fWide = TRUE;
-        auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(drop) + sizeof(DROPFILES));
-        for (const auto& path : paths) {
-            std::memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
-            dst += path.size() + 1;
-        }
-        ::GlobalUnlock(mem);
-        bool ok = false;
-        if (::OpenClipboard(hwnd)) {
-            ::EmptyClipboard();
-            ok = ::SetClipboardData(CF_HDROP, mem) != nullptr;
-            ::CloseClipboard();
-        }
-        if (!ok) {
-            ::GlobalFree(mem);
-        }
+        ::CloseClipboard();
         return ok;
     }
 

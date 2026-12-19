@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/file_drop.h"
 #include "core/gdiplus_scope.h"
 
 namespace pellic {
@@ -987,7 +988,7 @@ void ImageBuffer::ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse
     }
 }
 
-bool ImageBuffer::CopyToClipboard(HWND owner) const {
+bool ImageBuffer::CopyToClipboard(HWND owner, const std::wstring& savedPath) const {
     if (Empty()) {
         return false;
     }
@@ -996,14 +997,13 @@ bool ImageBuffer::CopyToClipboard(HWND owner) const {
     const size_t imageBytes = dstStride * static_cast<size_t>(height_);
     const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
 
-    HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, totalBytes);
-    if (!hMem) {
+    UniqueHGlobal dib(::GlobalAlloc(GMEM_MOVEABLE, totalBytes));
+    if (!dib) {
         return false;
     }
 
-    void* locked = ::GlobalLock(hMem);
+    void* locked = ::GlobalLock(dib.get());
     if (!locked) {
-        ::GlobalFree(hMem);
         return false;
     }
 
@@ -1034,7 +1034,8 @@ bool ImageBuffer::CopyToClipboard(HWND owner) const {
         }
     }
 
-    ::GlobalUnlock(hMem);
+    ::GlobalUnlock(dib.get());
+    auto files = CreateFileDrop({&savedPath, 1});
 
     bool opened = false;
     for (int attempt = 0; attempt < 10; ++attempt) {
@@ -1045,19 +1046,23 @@ bool ImageBuffer::CopyToClipboard(HWND owner) const {
         ::Sleep(10);
     }
     if (!opened) {
-        ::GlobalFree(hMem);
         return false;
     }
 
-    ::EmptyClipboard();
-    if (!::SetClipboardData(CF_DIB, hMem)) {
+    // Publish the pixels first for applications that use the first format they understand.
+    if (!::EmptyClipboard() || !::SetClipboardData(CF_DIB, dib.get())) {
         ::CloseClipboard();
-        ::GlobalFree(hMem);
         return false;
     }
+    dib.release();
 
+    bool complete = savedPath.empty();
+    if (files && ::SetClipboardData(CF_HDROP, files.get())) {
+        files.release();
+        complete = true;
+    }
     ::CloseClipboard();
-    return true;
+    return complete;
 }
 
 }  // namespace pellic

@@ -1046,22 +1046,24 @@ bool PellicApp::ShouldShowGalleryAfterCapture() const noexcept {
     return settings_.galleryAutoShow || gallery_.IsVisible();
 }
 
-void PellicApp::FinishScreenshot(ImageBuffer& image) {
-    const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
+bool PellicApp::FinishScreenshot(ImageBuffer& image, bool startAutoHideTimer) {
+    std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
     const bool saved = !savedPath.empty() && image.SaveAs(savedPath, settings_.imageFormat);
     if (!saved) {
         LogError(L"capture", L"save failed: " + (savedPath.empty() ? std::wstring(L"no file name") : LogFileNameOf(savedPath)));
+        savedPath.clear();
     }
-    if (!image.CopyToClipboard(hwnd_)) {
-        LogWarning(L"capture", L"clipboard copy failed");
+    if (!image.CopyToClipboard(hwnd_, savedPath)) {
+        LogWarning(L"capture", L"clipboard copy failed for one or more formats");
     }
     image.Reset();
 
     if (saved && ShouldShowGalleryAfterCapture()) {
-        gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
+        gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), startAutoHideTimer, savedPath);
     } else {
         MaybeTrimIdleMemory();
     }
+    return saved;
 }
 
 // ---- Recording: the tray only selects the region and launches/observes the recorder child ----
@@ -1290,23 +1292,7 @@ LRESULT PellicApp::HandleTestCapture(WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
-    if (savedPath.empty() || !cropped.SaveAs(savedPath, settings_.imageFormat)) {
-        cropped.Reset();
-        MaybeTrimIdleMemory();
-        return 0;
-    }
-
-    cropped.CopyToClipboard(hwnd_);
-    cropped.Reset();
-
-    if (ShouldShowGalleryAfterCapture()) {
-        const bool startAutoHideTimer = (wParam != 0);
-        gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), startAutoHideTimer, savedPath);
-    } else {
-        MaybeTrimIdleMemory();
-    }
-    return 1;
+    return FinishScreenshot(cropped, wParam != 0) ? 1 : 0;
 }
 
 void PellicApp::OpenSettings() {

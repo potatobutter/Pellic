@@ -17,6 +17,7 @@
 #include "core/capture_keys.h"
 #include "core/element_probe.h"
 #include "core/element_snap.h"
+#include "core/file_drop.h"
 #include "core/gdiplus_scope.h"
 #include "core/guide_color.h"
 #include "core/hotkeys.h"
@@ -618,8 +619,27 @@ void TestThumbnailDiskCache() {
     pellic::SetThumbnailCacheDirOverrideForTest(L"");
 }
 
+void CheckSingleFileDrop(HGLOBAL data, const std::wstring& path) {
+    ASSERT_NE(data, nullptr);
+    if (!data) {
+        return;
+    }
+    auto drop = reinterpret_cast<HDROP>(data);
+    ASSERT_EQ(::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0), 1u);
+    std::vector<wchar_t> name(path.size() + 1);
+    ASSERT_EQ(::DragQueryFileW(drop, 0, name.data(), static_cast<UINT>(name.size())), path.size());
+    ASSERT_EQ(std::wstring(name.data()), path);
+}
+
 void TestClipboardCopy() {
     std::printf("Running TestClipboardCopy...\n");
+    // Exercise the same Unicode file list on CI without touching the system clipboard.
+    const std::wstring path = (GetBuildTestTmpDir() / L"スクショ 01.png").wstring();
+    const std::wstring empty;
+    ASSERT_TRUE(!pellic::CreateFileDrop({&empty, 1}));
+    auto files = pellic::CreateFileDrop({&path, 1});
+    CheckSingleFileDrop(files.get(), path);
+
     if (pellic_test::SkipInteractive()) {
         pellic_test::ReportSkip("system clipboard round trip");
         return;
@@ -629,10 +649,15 @@ void TestClipboardCopy() {
     SetPixelBGRA(buf, 0, 0, 11, 22, 33, 255);        // top-left
     SetPixelBGRA(buf, 15, 11, 44, 55, 66, 255);     // bottom-right
 
-    ASSERT_TRUE(buf.CopyToClipboard(nullptr));
+    HWND owner = ::CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_TRUE(buf.SaveAsPng(path));
+    ASSERT_TRUE(buf.CopyToClipboard(owner, path));
     ASSERT_TRUE(::IsClipboardFormatAvailable(CF_DIB) != FALSE);
+    ASSERT_TRUE(::IsClipboardFormatAvailable(CF_HDROP) != FALSE);
 
     if (::OpenClipboard(nullptr)) {
+        CheckSingleFileDrop(::GetClipboardData(CF_HDROP), path);
         HANDLE hData = ::GetClipboardData(CF_DIB);
         ASSERT_NE(hData, nullptr);
         if (hData) {
@@ -665,6 +690,13 @@ void TestClipboardCopy() {
     } else {
         ASSERT_TRUE(false);
     }
+
+    // A failed save or an image-only copy must not leave the previous file on the clipboard.
+    ASSERT_TRUE(buf.CopyToClipboard(owner));
+    ASSERT_TRUE(::IsClipboardFormatAvailable(CF_DIB) != FALSE);
+    ASSERT_TRUE(::IsClipboardFormatAvailable(CF_HDROP) == FALSE);
+    ::DestroyWindow(owner);
+    std::filesystem::remove(path);
 }
 
 void WriteDummyFileWithTime(const std::wstring& path, ULONGLONG fileTimeValue) {

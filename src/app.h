@@ -89,7 +89,7 @@ private:
     void ApplySnapSettingsToOverlay();
     void PersistStickySnapTargetIfChanged();
     bool ShouldShowGalleryAfterCapture() const noexcept;
-    void FinishScreenshot(ImageBuffer& image);
+    bool FinishScreenshot(ImageBuffer& image, bool startAutoHideTimer = true);
     bool IsBusyCapturing() const noexcept;
 
     void StartRecordingFlow(HotkeyAction action);

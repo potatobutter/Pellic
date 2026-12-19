@@ -19,7 +19,7 @@ Everything stays on your PC, in your own user profile:
 
 The diagnostic log records events such as start, exit and errors (with error codes and at most a file name); it never contains what you captured, window titles or your folder names, and is capped at about 2 MB. When Pellic crashes it writes a crash dump (a snapshot of its own memory at that moment, which may include parts of what was on screen) to the same folder and keeps only the latest five. Neither is ever sent: they are there so you can attach them to a bug report yourself if you choose ("Open logs folder" in the tray menu opens the folder).
 
-Captures are also copied to the Windows clipboard so you can paste them. Deleting these folders removes everything Pellic has stored; uninstalling Pellic never deletes your captures.
+Pellic copies each screenshot to the Windows clipboard. When the file is saved, Pellic also puts its full path on the clipboard so you can paste the file into File Explorer. Deleting these folders removes everything Pellic has stored. Uninstalling Pellic never deletes your captures.
 
 While recording, media is written under `.pending` with a small receipt containing its intended file name. It becomes a gallery item only after finalization and native worker cleanup succeed. Interrupted, timed-out or failed recordings stay there for manual recovery or deletion; they are not uploaded, automatically published, or silently deleted. They may contain captured video and audio.
 
@@ -37,7 +37,7 @@ Questions about this policy: open an issue in the Pellic GitHub repository.
 
 Pellic はデータを一切収集しません。アカウント、解析、テレメトリ、クラッシュレポートの送信、広告はなく、ネットワーク接続も行いません（更新確認もありません）。撮影した画像や録画は、ユーザー自身がコピー・共有しない限り PC の外に出ません。
 
-保存先はすべて自分の PC のユーザープロファイル内です：スクリーンショットは `Pictures\Pellic`、録画は `Videos\Pellic`、設定とサムネイルキャッシュは `%LOCALAPPDATA%\Pellic`（ポータブル版では `Pellic.exe` と同じフォルダー）です。撮影した画像はクリップボードにもコピーされます。
+保存先はすべて自分の PC のユーザープロファイル内です。スクリーンショットは `Pictures\Pellic`、録画は `Videos\Pellic`、設定とサムネイルキャッシュは `%LOCALAPPDATA%\Pellic`（ポータブル版では `Pellic.exe` と同じフォルダー）です。撮影した画像は Windows のクリップボードにもコピーされます。保存に成功すると、エクスプローラーに貼り付けられるように、ファイルのフルパスもクリップボードに追加されます。
 
 録画中は `Videos\Pellic\.pending` に動画・音声と予定ファイル名を含む小さなreceiptを保存し、最終化と native worker の後片付けに成功してからギャラリーへ公開します。失敗・時間超過・中断で残ったファイルは、手動で救済・削除できるよう保持します。自動公開・無断削除・送信はしません。
 

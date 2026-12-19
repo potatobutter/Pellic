@@ -1,11 +1,12 @@
 #include "ui/ole_drag_drop.h"
 
 #include <ole2.h>
-#include <shlobj.h>
 
 #include <algorithm>
 #include <cstring>
 #include <new>
+
+#include "core/file_drop.h"
 
 namespace pellic {
 
@@ -139,47 +140,13 @@ public:
             return qhr;
         }
 
-        size_t charsNeeded = 1;  // final double-null terminator
-        for (const auto& path : filePaths_) {
-            if (!path.empty()) {
-                charsNeeded += path.size() + 1;
-            }
-        }
-        if (charsNeeded <= 1) {
-            return E_FAIL;
-        }
-
-        const size_t totalBytes = sizeof(DROPFILES) + charsNeeded * sizeof(wchar_t);
-        HGLOBAL hMem = ::GlobalAlloc(GHND | GMEM_SHARE, totalBytes);
-        if (!hMem) {
+        auto files = CreateFileDrop(filePaths_);
+        if (!files) {
             return E_OUTOFMEMORY;
         }
-
-        void* raw = ::GlobalLock(hMem);
-        if (!raw) {
-            ::GlobalFree(hMem);
-            return E_OUTOFMEMORY;
-        }
-
-        auto* df = static_cast<DROPFILES*>(raw);
-        df->pFiles = sizeof(DROPFILES);
-        df->pt = POINT{0, 0};
-        df->fNC = FALSE;
-        df->fWide = TRUE;
-
-        auto* dst = reinterpret_cast<wchar_t*>(static_cast<uint8_t*>(raw) + sizeof(DROPFILES));
-        for (const auto& path : filePaths_) {
-            if (!path.empty()) {
-                std::memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
-                dst += path.size() + 1;
-            }
-        }
-        *dst = L'\0';
-
-        ::GlobalUnlock(hMem);
 
         pmedium->tymed = TYMED_HGLOBAL;
-        pmedium->hGlobal = hMem;
+        pmedium->hGlobal = files.release();
         pmedium->pUnkForRelease = nullptr;
         return S_OK;
     }
