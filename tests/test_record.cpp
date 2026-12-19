@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -175,6 +176,10 @@ void TestRecorderProcess() {
     args.autoStart = true;
     args.autoStopMs = 1500;
     std::filesystem::create_directories(args.storageDir);
+    std::set<std::filesystem::path> existing;
+    for (const auto& entry : std::filesystem::directory_iterator(args.storageDir)) {
+        existing.insert(entry.path());
+    }
     // The bar and its menus follow the interface language chosen in settings.ini, which the child
     // reads itself (portable mode and the packaged app included). English here, so the language and
     // the text lookup are both visible in the child's own log line.
@@ -202,7 +207,7 @@ void TestRecorderProcess() {
     }
     ::CloseHandle(pi.hProcess);
     Check(wait == WAIT_OBJECT_0, "recorder process exits by itself");
-    Check(code == 0, "recorder process reports a saved clip");
+    Check(code == pellic::kRecordExitSaved, "recorder process reports a saved clip");
 
     // The child resolved the language from that settings.ini before its first text lookup, and the
     // recording bar's own lookup returned the English wording (tests/test_core.cpp covers the table
@@ -221,8 +226,9 @@ void TestRecorderProcess() {
     }
 
     std::wstring clip;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(root / L"storage")) {
-        if (entry.path().extension() == L".mp4") {
+    // An old clip or a failed recording under .pending cannot satisfy this run.
+    for (const auto& entry : std::filesystem::directory_iterator(args.storageDir)) {
+        if (entry.path().extension() == L".mp4" && !existing.contains(entry.path())) {
             clip = entry.path().wstring();
         }
     }

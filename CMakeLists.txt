@@ -180,6 +180,30 @@ endif()
 
 enable_testing()
 
+add_executable(pellic_state_tests tests/test_state.cpp)
+target_include_directories(pellic_state_tests PRIVATE src)
+add_test(NAME pellic_state_tests COMMAND pellic_state_tests)
+
+add_executable(pellic_record_deadline_tests tests/test_record_deadline.cpp)
+target_include_directories(pellic_record_deadline_tests PRIVATE src)
+target_compile_definitions(pellic_record_deadline_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    target_compile_options(pellic_record_deadline_tests PRIVATE /W4 /WX /permissive- /utf-8)
+endif()
+add_test(NAME pellic_record_deadline_tests COMMAND pellic_record_deadline_tests)
+set_tests_properties(pellic_record_deadline_tests PROPERTIES TIMEOUT 45)
+
+# Real worker, watchdog, file publication and gallery. Only this test links the
+# stand-ins for desktop capture, WASAPI and the MP4 writer instead of those devices.
+add_executable(pellic_record_lifecycle_tests
+    tests/test_record_lifecycle.cpp
+    src/recorder/recorder_engine.cpp
+    src/recorder/gif_writer.cpp
+)
+target_link_libraries(pellic_record_lifecycle_tests PRIVATE pellic_core mfplat)
+add_test(NAME pellic_record_lifecycle_tests COMMAND pellic_record_lifecycle_tests)
+set_tests_properties(pellic_record_lifecycle_tests PROPERTIES TIMEOUT 60)
+
 add_executable(pellic_tests
     tests/test_core.cpp
 )

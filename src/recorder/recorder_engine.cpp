@@ -8,12 +8,16 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "core/image_buffer.h"
 #include "recorder/audio_capture.h"
+#include "recorder/audio_queue.h"
+#include "recorder/recording_output.h"
+#include "recorder/record_watchdog.h"
 #include "recorder/desktop_capture.h"
 #include "recorder/gif_writer.h"
 #include "recorder/mf_scope.h"
@@ -27,12 +31,6 @@ constexpr int kMinCanvasWidth = 160;   // hardware encoders refuse very small fr
 constexpr int kMinCanvasHeight = 96;
 constexpr int64_t kMaxVideoBacklog = 60;
 constexpr int kEarlyFallbackFrames = 12;
-
-struct AudioChunk {
-    std::vector<int16_t> samples;
-    LONGLONG timestamp = 0;
-    uint32_t frames = 0;
-};
 
 LONGLONG QpcNow() noexcept {
     LARGE_INTEGER v{};
@@ -68,10 +66,13 @@ struct RecorderEngine::Impl {
     mutable std::mutex statsMutex;
     RecorderStats stats;
     std::wstring finishError;
+    std::wstring publishedPath;
     bool finishOk = false;
+    RecordingOutput output;
 
     std::mutex audioMutex;
-    std::deque<AudioChunk> audioQueue;
+    AudioQueue audioQueue;
+    std::atomic<bool> audioOverflow{false};
 
     void SignalReady(bool ok, std::wstring error) {
         {
@@ -101,6 +102,11 @@ void RecorderEngine::Impl::Run() {
     }
     if (!isGif && !mf.ok()) {
         SignalReady(false, L"Media Foundation could not start");
+        return;
+    }
+    std::wstring outputError;
+    if (!output.Begin(config.outputPath, outputError)) {
+        SignalReady(false, outputError);
         return;
     }
 
@@ -142,12 +148,14 @@ void RecorderEngine::Impl::Run() {
 
     AudioCapture audio;
     AudioCapture::Sink audioSink = [this](const int16_t* samples, uint32_t frames, LONGLONG ts) {
-        AudioChunk chunk;
-        chunk.samples.assign(samples, samples + static_cast<size_t>(frames) * 2);
-        chunk.timestamp = ts;
-        chunk.frames = frames;
+        // Encoder startup audio predates the video clock and is not recorded.
+        if (!recording.load()) return;
         std::lock_guard<std::mutex> lock(audioMutex);
-        audioQueue.push_back(std::move(chunk));
+        if (!audioQueue.Push(samples, frames, ts)) {
+            audioOverflow = true;
+            stopRequested = true;
+            if (stopEvent) ::SetEvent(stopEvent);
+        }
     };
     int audioSources = 0;
     if (!isGif && (config.options.systemAudio || config.options.microphone)) {
@@ -169,7 +177,7 @@ void RecorderEngine::Impl::Run() {
 
     auto openMp4 = [&](bool useHardware, const VideoEncoderInfo& enc) -> bool {
         Mp4WriterConfig wc;
-        wc.path = config.outputPath;
+        wc.path = output.WorkingPath().wstring();
         wc.width = canvasW;
         wc.height = canvasH;
         wc.fps = fps;
@@ -184,7 +192,7 @@ void RecorderEngine::Impl::Run() {
 
     std::wstring openError;
     if (isGif) {
-        if (!gif.Open(config.outputPath, canvasW, canvasH)) {
+        if (!gif.Open(output.WorkingPath().wstring(), canvasW, canvasH)) {
             SignalReady(false, L"GIF encoder: " + gif.LastError());
             return;
         }
@@ -218,6 +226,10 @@ void RecorderEngine::Impl::Run() {
     // frames are not "late". Audio recorded before this point is discarded.
     qpcStart = QpcNow();
     const LONGLONG audioOffset = (qpcStart - audioQpcStart) * 10000000LL / freq;
+    if (config.watchdog && !config.watchdog->Running()) {
+        SignalReady(false, L"recording startup deadline exceeded");
+        return;
+    }
     recording = true;
     SignalReady(true, {});
 
@@ -245,20 +257,25 @@ void RecorderEngine::Impl::Run() {
 
     auto drainAudio = [&]() {
         if (audioSources <= 0 || isGif) {
-            return;
+            return true;
         }
         std::deque<AudioChunk> local;
         {
             std::lock_guard<std::mutex> lock(audioMutex);
-            local.swap(audioQueue);
+            local = audioQueue.Take();
         }
-        for (const AudioChunk& chunk : local) {
+        return WriteAudioChunks(local, [&](const AudioChunk& chunk) {
             const LONGLONG ts = chunk.timestamp - audioOffset - tsBase;
             if (ts < 0) {
-                continue;
+                return true;
             }
-            mp4->WriteAudio(chunk.samples.data(), chunk.frames, ts);
-        }
+            if (!mp4->WriteAudio(chunk.samples.data(), chunk.frames, ts)) {
+                failure = mp4->LastError();
+                if (failure.empty()) failure = L"audio write failed";
+                return false;
+            }
+            return true;
+        });
     };
 
     auto restartInSoftware = [&](LONGLONG currentTs) {
@@ -319,7 +336,7 @@ void RecorderEngine::Impl::Run() {
             haveGifPrev = true;
             ++written;
         } else {
-            drainAudio();
+            if (!drainAudio()) { failed = true; break; }
             if (mp4->VideoBacklog() > kMaxVideoBacklog) {
                 ++dropped;  // the encoder cannot keep up: skip rather than grow without bound
             } else {
@@ -338,6 +355,12 @@ void RecorderEngine::Impl::Run() {
         }
         ++index;
 
+        if (config.watchdog && !config.watchdog->Progress()) {
+            failed = true;
+            failure = L"recording progress deadline exceeded";
+            break;
+        }
+
         if ((written & 31u) == 0) {
             std::lock_guard<std::mutex> lock(statsMutex);
             stats.framesWritten = written;
@@ -347,7 +370,12 @@ void RecorderEngine::Impl::Run() {
     }
 
     // ---- finish ----
+    if (config.watchdog) config.watchdog->Stop();
     audio.Stop();
+    if (audioOverflow.load()) {
+        failed = true;
+        failure = L"audio encoder could not keep up; recording stopped";
+    }
     bool finished = !failed;
     if (isGif) {
         if (finished && haveGifPrev) {
@@ -363,7 +391,7 @@ void RecorderEngine::Impl::Run() {
         }
     } else {
         if (finished) {
-            drainAudio();
+            finished = drainAudio();
         }
         if (!mp4->Finalize() && finished) {
             finished = false;
@@ -388,10 +416,8 @@ void RecorderEngine::Impl::Run() {
 RecorderEngine::RecorderEngine() : impl_(std::make_unique<Impl>()) {}
 
 RecorderEngine::~RecorderEngine() {
-    std::wstring ignored;
-    if (impl_->worker.joinable()) {
-        Stop(&ignored);
-    }
+    // Losing the session (e.g. WM_QUIT during recording) is not a request to save.
+    if (impl_->worker.joinable()) StopInternal(nullptr, false);
 }
 
 bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
@@ -409,7 +435,10 @@ bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
     s.stats = RecorderStats{};
     s.finishOk = false;
     s.finishError.clear();
-    s.audioQueue.clear();
+    s.publishedPath.clear();
+    s.output = RecordingOutput{};
+    s.audioQueue.Clear();
+    s.audioOverflow = false;
     s.stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
     s.worker = std::thread([&s] { s.Run(); });
@@ -425,16 +454,22 @@ bool RecorderEngine::Start(const RecorderConfig& config, std::wstring* error) {
         s.worker.join();
         ::CloseHandle(s.stopEvent);
         s.stopEvent = nullptr;
+        if (s.config.watchdog) s.config.watchdog->Complete();
     }
     return ok;
 }
 
 bool RecorderEngine::Stop(std::wstring* error) {
+    return StopInternal(error, true);
+}
+
+bool RecorderEngine::StopInternal(std::wstring* error, bool publish) {
     Impl& s = *impl_;
     if (!s.worker.joinable()) {
         return s.finishOk;
     }
     s.stopRequested = true;
+    if (s.config.watchdog) s.config.watchdog->Stop();
     if (s.stopEvent) {
         ::SetEvent(s.stopEvent);
     }
@@ -444,6 +479,18 @@ bool RecorderEngine::Stop(std::wstring* error) {
         s.stopEvent = nullptr;
     }
     std::lock_guard<std::mutex> lock(s.statsMutex);
+    // Join proves every native object (including COM/MF/capture destructors) returned.
+    // A late completion cannot publish after its deadline, even if the watchdog thread
+    // has not yet been scheduled. Native hangs therefore retain only the staged file.
+    if (s.config.watchdog && !s.config.watchdog->Complete()) {
+        s.finishOk = false;
+        s.finishError = L"recording stop deadline exceeded";
+    }
+    if (!publish) return false;
+    if (s.finishOk && s.publishedPath.empty()) {
+        s.finishOk = s.output.Publish(s.finishError);
+        if (s.finishOk) s.publishedPath = s.config.outputPath;
+    }
     if (!s.finishOk && error) {
         *error = s.finishError;
     }
@@ -467,7 +514,16 @@ RecorderStats RecorderEngine::Stats() const {
 }
 
 const std::wstring& RecorderEngine::OutputPath() const noexcept {
-    return impl_->config.outputPath;
+    return impl_->publishedPath;
+}
+
+std::wstring RecorderEngine::PendingPath() const {
+    const Impl& s = *impl_;
+    if (s.worker.joinable() || s.finishOk) return {};
+    const auto& path = s.output.WorkingPath();
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec)) return {};
+    return path.wstring();
 }
 
 }  // namespace pellic

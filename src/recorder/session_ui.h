@@ -8,11 +8,6 @@
 
 namespace pellic {
 
-// Exit codes of the recorder process.
-inline constexpr int kRecordExitSaved = 0;
-inline constexpr int kRecordExitFailed = 1;
-inline constexpr int kRecordExitCancelled = 2;
-
 // Runs one recording session in this (short-lived) process: the dashed selection frame, the
 // control bar, the capture engine. Returns when the session ends; the value is the process exit
 // code. The saved file's path is sent to args.ownerHwnd with WM_COPYDATA before returning.

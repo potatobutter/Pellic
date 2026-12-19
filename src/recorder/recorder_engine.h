@@ -11,6 +11,7 @@
 
 namespace pellic {
 
+class RecordWatchdog;
 class MicLevelMeter;  // recorder/audio_capture.h
 
 struct RecorderConfig {
@@ -20,6 +21,7 @@ struct RecorderConfig {
     std::wstring outputPath;        // full path; the extension matches options.format
     MicLevelMeter* micMeter = nullptr;  // owned by the caller; receives the microphone level
     bool allowDuplication = true;   // false forces GDI capture
+    RecordWatchdog* watchdog = nullptr; // helper-owned; outlives all native worker cleanup
 };
 
 struct RecorderStats {
@@ -53,15 +55,19 @@ public:
 
     // Returns once recording runs (or failed to start, with `error` set).
     bool Start(const RecorderConfig& config, std::wstring* error);
-    // Stops, flushes and finalizes the file. Returns false (with `error`) when the output is unusable.
+    // Stops, flushes, joins native cleanup, then publishes. Returns false (with `error`)
+    // when the output is unusable or completion missed the helper's deadline.
     bool Stop(std::wstring* error);
 
     bool IsRecording() const noexcept;
     LONGLONG ElapsedMs() const noexcept;
     RecorderStats Stats() const;
     const std::wstring& OutputPath() const noexcept;
+    // After a failed Start/Stop only. Never send this path to the gallery or the log.
+    std::wstring PendingPath() const;
 
 private:
+    bool StopInternal(std::wstring* error, bool publish);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

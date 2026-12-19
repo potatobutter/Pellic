@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/bar_placement.h"
@@ -29,6 +30,7 @@
 #include "recorder/encoder_enum.h"
 #include "recorder/media_probe.h"
 #include "recorder/recorder_engine.h"
+#include "recorder/record_watchdog.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -201,6 +203,7 @@ private:
     void Finish(int exitCode);
     bool ResolveSelectedEncoder(VideoEncoderInfo& out) const;
     void ReportError(const std::wstring& text);
+    void ShowRecordingError(std::wstring error) const;
     void SyncMeter();
     void StartPreview();
     void StopPreview();
@@ -208,6 +211,11 @@ private:
     void TickMeter();
     RECT VirtualRect() const;
 
+    // Declared first, destroyed last: it also covers native destructor/thread joins
+    // while Session unwinds. No thread is killed inside a process that keeps running.
+    RecordWatchdog watchdog_{[](RecordDeadlineStage) {
+        ::TerminateProcess(::GetCurrentProcess(), kRecordExitTimedOut);
+    }};
     HINSTANCE hInst_;
     RecordSessionArgs args_;
     RecordOptions options_;
@@ -239,9 +247,11 @@ private:
 
     Phase phase_ = Phase::Ready;
     int exitCode_ = kRecordExitCancelled;
-    bool done_ = false;
+    std::atomic<bool> done_{false};
     std::wstring savedPath_;
 
+    // Both the preview and a still-running engine may use this until their last audio thread joins.
+    MicLevelMeter meter_;
     RecorderEngine engine_;
     std::thread startThread_;
     std::thread stopThread_;
@@ -256,7 +266,6 @@ private:
 
     // Microphone gauge: the sensitivity and the loudest sample of each block. Before recording a
     // microphone-only capture (micPreview_) feeds it; while recording the engine's capture does.
-    MicLevelMeter meter_;
     AudioCapture micPreview_;
     std::thread previewThread_;
     bool previewRunning_ = false;
@@ -296,6 +305,7 @@ void Session::SaveOptions() const {
 }
 
 int Session::Run() {
+    watchdog_.Start();
     if (!args_.storageDir.empty()) {
         SetStorageDirOverrideForTest(args_.storageDir);
     }
@@ -321,6 +331,11 @@ int Session::Run() {
     }
     toggleMsg_ = ::RegisterWindowMessageW(kRecordToggleMessageName);
 
+    // Publish the bar handle before the discovery thread can post its result.
+    if (!CreateWindows()) {
+        return kRecordExitFailed;
+    }
+
     // Encoder discovery loads Media Foundation; it runs beside the UI and finishes long before
     // anyone presses record.
     encoderThread_ = std::thread([this] {
@@ -335,17 +350,11 @@ int Session::Run() {
         }
     });
 
-    if (!CreateWindows()) {
-        if (encoderThread_.joinable()) {
-            encoderThread_.join();
-        }
-        return kRecordExitFailed;
-    }
-
     s_active_ = this;
     escHook_ = ::SetWindowsHookExW(WH_KEYBOARD_LL, &Session::EscHookProc, hInst_, 0);
 
     ShowWindows();
+    watchdog_.Complete(); // Ready may remain open as long as the user needs.
     if (args_.autoStart) {
         ::PostMessageW(bar_, kMsgBegin, 0, 0);
     }
@@ -362,6 +371,7 @@ int Session::Run() {
     }
     s_active_ = nullptr;
     done_ = true;
+    watchdog_.Stop(); // bound both preview shutdown and outstanding encoder discovery on cancel
     StopPreview();
     if (startThread_.joinable()) startThread_.join();
     if (stopThread_.joinable()) stopThread_.join();
@@ -1347,7 +1357,8 @@ LRESULT Session::HandleBar(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_TIMER:
         if (wParam == kTimerClock) {
-            InvalidateBar();
+            if (phase_ == Phase::Recording && !engine_.IsRecording()) BeginStop();
+            else InvalidateBar();
         } else if (wParam == kTimerAutoStop) {
             ::KillTimer(hwnd, kTimerAutoStop);
             if (phase_ == Phase::Recording) {
@@ -1413,9 +1424,10 @@ LRESULT CALLBACK Session::EscHookProc(int code, WPARAM wParam, LPARAM lParam) {
 // recording lifecycle
 
 void Session::BeginRecording() {
-    if (phase_ != Phase::Ready) {
+    if (done_ || phase_ != Phase::Ready) {
         return;
     }
+    if (!watchdog_.Start()) return;
     if (encoderThread_.joinable()) {
         encoderThread_.join();  // normally long finished
     }
@@ -1426,6 +1438,7 @@ void Session::BeginRecording() {
     cfg.options.fps = NormalizeRecordFps(options_.fps);
     if (options_.format != RecordFormat::Gif) {
         if (!ResolveSelectedEncoder(cfg.encoder)) {
+            watchdog_.Complete();
             ReportError(UiText(UiTextId::RecorderNoEncoder));
             if (args_.autoStart) {
                 Finish(kRecordExitFailed);
@@ -1434,6 +1447,7 @@ void Session::BeginRecording() {
         }
     }
     cfg.outputPath = GenerateNewVideoPath(RecordFormatExtension(options_.format));
+    cfg.watchdog = &watchdog_;
     cfg.micMeter = &meter_;
     SaveOptions();
 
@@ -1488,6 +1502,20 @@ void Session::OnStarted(bool ok) {
     ::SetWindowLongPtrW(frame_, GWL_EXSTYLE, ::GetWindowLongPtrW(frame_, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
     ::InvalidateRect(frame_, nullptr, FALSE);
     ReportError(UiText(UiTextId::RecorderCannotStart));
+    ShowRecordingError(std::move(error));
+}
+
+void Session::ShowRecordingError(std::wstring error) const {
+    // Add the local path only to the dialog, after logging the diagnostic.
+    if (const auto pending = engine_.PendingPath(); !pending.empty()) {
+        error += L"\n\n";
+        error += UiText(UiTextId::RecorderUnfinishedFile);
+        error += L"\n" + pending;
+        if (::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_YESNO | MB_ICONERROR | MB_TOPMOST) == IDYES) {
+            OpenFolderInExplorer({}, pending);
+        }
+        return;
+    }
     if (!error.empty()) {
         ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
@@ -1497,6 +1525,7 @@ void Session::BeginStop() {
     if (phase_ != Phase::Recording) {
         return;
     }
+    watchdog_.Stop();
     phase_ = Phase::Stopping;
     ::KillTimer(bar_, kTimerClock);
     InvalidateBar();
@@ -1528,9 +1557,7 @@ void Session::OnStopped(bool ok) {
         error = workerError_;
     }
     LogError(L"record", L"recording could not be finished: " + (error.empty() ? std::wstring(L"no details") : error));
-    if (!args_.autoStart && !error.empty()) {
-        ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
-    }
+    if (!args_.autoStart) ShowRecordingError(std::move(error));
     Finish(kRecordExitFailed);
 }
 
