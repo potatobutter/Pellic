@@ -23,6 +23,7 @@ constexpr UiTextEntry kUiTextTable[] = {
     {UiTextId::TrayOpenCapturesFolder, L"保存フォルダを開く", L"Open captures folder"},
     {UiTextId::TrayOpenLogsFolder, L"ログフォルダを開く", L"Open logs folder"},
     {UiTextId::TraySettings, L"設定...", L"Settings..."},
+    {UiTextId::TrayAbout, L"Pellic について", L"About Pellic"},
     {UiTextId::TrayExit, L"終了", L"Exit"},
 
     {UiTextId::RecorderSourceResolution, L"ソース", L"Source"},

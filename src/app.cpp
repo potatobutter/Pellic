@@ -41,6 +41,14 @@ constexpr UINT kCmdSettings = 1004;
 constexpr UINT kCmdExit = 1005;
 constexpr UINT kCmdRecord = 1006;
 constexpr UINT kCmdOpenLogs = 1007;
+constexpr UINT kCmdAbout = 1008;
+
+// Native OK dialog with the build's four-part version (FileVersion, CI build number included). It is
+// created only when chosen and gone when closed, so it costs nothing while the tray idles.
+void ShowAboutDialog(HWND owner) {
+    ::MessageBoxW(owner, L"Pellic " L"" PELLIC_FILE_VERSION_STRING, UiText(UiTextId::TrayAbout),
+                  MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
 
 // "10.0.26100" from ntdll (GetVersionEx lies without a manifest entry for every release).
 std::wstring WindowsVersionText() {
@@ -687,6 +695,7 @@ void PellicApp::ShowTrayContextMenu() {
     ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenLogs, UiText(UiTextId::TrayOpenLogsFolder));
     ::AppendMenuW(menu.get(), MF_STRING, kCmdSettings, UiText(UiTextId::TraySettings));
     ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdAbout, UiText(UiTextId::TrayAbout));
     ::AppendMenuW(menu.get(), MF_STRING, kCmdExit, UiText(UiTextId::TrayExit));
 
     POINT pt{};
@@ -729,6 +738,9 @@ void PellicApp::ShowTrayContextMenu() {
         break;
     case kCmdSettings:
         OpenSettings();
+        break;
+    case kCmdAbout:
+        ShowAboutDialog(hwnd_);
         break;
     case kCmdExit:
         ::DestroyWindow(hwnd_);

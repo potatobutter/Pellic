@@ -4173,9 +4173,12 @@ void TestUiText() {
     pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::Japanese);
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"\u7d42\u4e86");
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TraySettings)) == L"\u8a2d\u5b9a...");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayAbout)) ==
+                L"Pellic \u306b\u3064\u3044\u3066");
     pellic::SetUiLanguageOverrideForTest(pellic::UiLanguage::English);
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayExit)) == L"Exit");
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TraySettings)) == L"Settings...");
+    ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::TrayAbout)) == L"About Pellic");
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::SettingsCaptureElevated)) ==
                 L"Capture over elevated apps");
     ASSERT_TRUE(std::wstring(pellic::UiText(pellic::UiTextId::EditorSaveCopy)) == L"Save copy");

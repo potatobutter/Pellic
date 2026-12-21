@@ -41,7 +41,7 @@ A Microsoft Store (MSIX) build is built from the same sources (see [Microsoft St
 
 ## Usage
 
-Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; right-click for the menu (capture, open gallery, open save folder, open log folder, settings, exit).
+Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; right-click for the menu (capture, open gallery, open save folder, open log folder, settings, about, exit).
 
 ### Capture
 

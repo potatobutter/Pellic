@@ -19,6 +19,7 @@ enum class UiTextId : int {
     TrayOpenCapturesFolder,
     TrayOpenLogsFolder,
     TraySettings,
+    TrayAbout,
     TrayExit,
 
     RecorderSourceResolution,
