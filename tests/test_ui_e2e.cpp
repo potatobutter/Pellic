@@ -3952,10 +3952,15 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(260, 220));
         PumpMessages(30);
 
+        // A real mouse resting over the overlay queues its own moves; restate ours right before
+        // the snapshot and the click, with nothing pumped in between.
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(260, 220));
+        ::SendMessageW(hwnd, WM_TIMER, 1, 0);
         const std::wstring hoverPng = (screenshotsDir / L"overlay_hover.png").wstring();
         ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, hoverPng));
         ASSERT_TRUE(std::filesystem::exists(hoverPng));
 
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(260, 220));
         ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(260, 220));
         ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(260, 220));
         PumpMessages(30);
@@ -3983,6 +3988,8 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(884, 490));
         PumpMessages(30);
 
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(884, 490));
+        ::SendMessageW(hwnd, WM_TIMER, 1, 0);
         const std::wstring dragPng = (screenshotsDir / L"overlay_drag.png").wstring();
         ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, dragPng));
         ASSERT_TRUE(std::filesystem::exists(dragPng));
