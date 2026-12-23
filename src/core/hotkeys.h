@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pellic {
 
@@ -88,5 +89,36 @@ HotkeyAssignResult TryAssignHotkey(
 // Repairs a set read from disk: invalid entries fall back to their default, a combination that
 // repeats an earlier action is reset, and if that still collides the whole set returns to the defaults.
 HotkeySet SanitizeHotkeySet(HotkeySet set) noexcept;
+
+// One RegisterHotKey registration: fsModifiers (MOD_* including MOD_NOREPEAT) and the key.
+struct SystemHotkey {
+    HotkeyAction action;
+    uint32_t modifiers;
+    uint32_t vk;
+};
+
+// The shortcuts the packaged (Store) build also registers with RegisterHotKey: it cannot elevate,
+// so its keyboard hook hears nothing while an elevated window is in front. Only combinations with
+// at least one modifier are listed; a single key such as PrtScr is not delivered there.
+std::vector<SystemHotkey> SystemHotkeysToRegister(const HotkeySet& set);
+
+enum class HotkeySource { Hook, System };
+
+// One key press must run its action once even if both the hook and WM_HOTKEY report it (the
+// system drops a hook that answers too slowly and then raises the hotkey as well). Repeats from
+// one source are the sender's business and always pass.
+class HotkeyDeduper {
+public:
+    static constexpr uint32_t kWindowMs = 200;
+
+    // `timeMs` is the message time of the report.
+    bool Accept(HotkeyAction action, HotkeySource source, uint32_t timeMs) noexcept;
+
+private:
+    bool seen_ = false;
+    HotkeyAction action_ = HotkeyAction::CaptureRegion;
+    HotkeySource source_ = HotkeySource::Hook;
+    uint32_t timeMs_ = 0;
+};
 
 }  // namespace pellic

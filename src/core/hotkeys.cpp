@@ -376,4 +376,36 @@ HotkeySet SanitizeHotkeySet(HotkeySet set) noexcept {
     return set.HasDuplicates() ? HotkeySet::Defaults() : set;
 }
 
+std::vector<SystemHotkey> SystemHotkeysToRegister(const HotkeySet& set) {
+    std::vector<SystemHotkey> result;
+    for (int i = 0; i < kHotkeyActionCount; ++i) {
+        const HotkeyAction action = HotkeyActionAt(i);
+        const Hotkey& hotkey = set[action];
+        if (!hotkey.IsSet() || (hotkey.mods & kModMask) == 0) {
+            continue;
+        }
+        uint32_t modifiers = MOD_NOREPEAT;
+        if (hotkey.mods & kModCtrl) modifiers |= MOD_CONTROL;
+        if (hotkey.mods & kModAlt) modifiers |= MOD_ALT;
+        if (hotkey.mods & kModShift) modifiers |= MOD_SHIFT;
+        if (hotkey.mods & kModWin) modifiers |= MOD_WIN;
+        result.push_back(SystemHotkey{action, modifiers, hotkey.vk});
+    }
+    return result;
+}
+
+bool HotkeyDeduper::Accept(HotkeyAction action, HotkeySource source, uint32_t timeMs) noexcept {
+    // Unsigned distance in either direction, so a tick wrap or reordered messages still compare.
+    const uint32_t forward = timeMs - timeMs_;
+    const uint32_t backward = timeMs_ - timeMs;
+    if (seen_ && action == action_ && source != source_ && (forward < kWindowMs || backward < kWindowMs)) {
+        return false;
+    }
+    seen_ = true;
+    action_ = action;
+    source_ = source;
+    timeMs_ = timeMs;
+    return true;
+}
+
 }  // namespace pellic

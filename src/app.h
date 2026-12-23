@@ -63,6 +63,7 @@ private:
     static constexpr UINT kMsgEditorSaved = WM_APP + 12;  // close the editor, show the gallery
     static constexpr UINT kMsgTrayCallback = WM_APP + 20;
     static constexpr UINT kMsgHotkey = WM_APP + 30;
+    static constexpr int kSystemHotkeyIdBase = 1;  // WM_HOTKEY id = base + action index
     static constexpr UINT kMsgRecordExited = WM_APP + 32;
 
     // What a pending (gallery-hide delayed) or running capture does once it can start.
@@ -99,6 +100,10 @@ private:
     void ClearRecordWait() noexcept;
     bool HasRecordSession() const noexcept { return recordProcess_ != nullptr; }
     void ApplyHotkeySettings();
+    // Packaged only: (re)registers the modifier shortcuts with RegisterHotKey, or none while the
+    // settings window records a key and during shutdown.
+    void RefreshSystemHotkeys() noexcept;
+    void UnregisterSystemHotkeys() noexcept;
     LRESULT HandleTestCapture(WPARAM wParam, LPARAM lParam);
     void OpenSettings();
 
@@ -133,6 +138,9 @@ private:
     ULONGLONG pendingHotkeyTickMs_ = 0;  // hotkey tick of the pending capture (timing log anchor)
     HotkeySet hotkeys_ = HotkeySet::Defaults();
     HWND keyCaptureHwnd_ = nullptr;     // settings window while it records a new shortcut
+    uint32_t systemHotkeyMask_ = 0;     // bit per action registered with RegisterHotKey
+    uint32_t systemPressVk_ = 0;        // key of the last WM_HOTKEY, to drop its auto-repeats
+    HotkeyDeduper hotkeyDeduper_;
 
     HANDLE recordProcess_ = nullptr;    // the running recorder child (one session at a time)
     HANDLE recordWait_ = nullptr;       // thread-pool wait on recordProcess_

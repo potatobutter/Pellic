@@ -280,6 +280,16 @@ LRESULT CALLBACK PellicApp::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
         const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         const DWORD vk = kbd->vkCode;
 
+        if (self->systemPressVk_ != 0 && self->systemPressVk_ == vk) {
+            // The system reported this press as WM_HOTKEY, so the hook never swallowed its
+            // key-down. While the key is still held, later downs are auto-repeat: drop them.
+            // (The async state does not include the current event yet.)
+            if (isDown && (::GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0) {
+                return 1;
+            }
+            self->systemPressVk_ = 0;
+        }
+
         if (isDown && !IsModifierVk(vk)) {
             const uint32_t mods = CurrentModifiers();
             if (self->keyCaptureHwnd_ != nullptr) {
@@ -398,9 +408,28 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case kMsgHotkey:
         if (!shuttingDown_ && wParam < static_cast<WPARAM>(kHotkeyActionCount)) {
-            OnHotkey(HotkeyActionAt(static_cast<int>(wParam)));
+            const HotkeyAction action = HotkeyActionAt(static_cast<int>(wParam));
+            if (hotkeyDeduper_.Accept(action, HotkeySource::Hook, static_cast<uint32_t>(::GetMessageTime()))) {
+                OnHotkey(action);
+            }
         }
         return 0;
+
+    case WM_HOTKEY: {
+        const int index = static_cast<int>(wParam) - kSystemHotkeyIdBase;
+        if (shuttingDown_ || index < 0 || index >= kHotkeyActionCount ||
+            (systemHotkeyMask_ & (1u << index)) == 0) {
+            break;
+        }
+        const HotkeyAction action = HotkeyActionAt(index);
+        systemPressVk_ = HIWORD(lParam);
+        if (hotkeyDeduper_.Accept(action, HotkeySource::System, static_cast<uint32_t>(::GetMessageTime()))) {
+            // The capture overlay takes the foreground (WM_HOTKEY grants that right), after which
+            // the hook hears Esc again.
+            OnHotkey(action);
+        }
+        return 0;
+    }
 
     case kMsgRecordExited:
         OnRecordSessionExited(static_cast<DWORD>(wParam), static_cast<DWORD>(lParam));
@@ -761,9 +790,38 @@ void PellicApp::InstallKeyboardHook() {
     if (!keyboardHook_) {
         LogError(L"hotkey", L"keyboard hook could not be installed: " + FormatErrorCode(::GetLastError()));
     }
+    RefreshSystemHotkeys();
+}
+
+void PellicApp::UnregisterSystemHotkeys() noexcept {
+    for (int i = 0; i < kHotkeyActionCount; ++i) {
+        if ((systemHotkeyMask_ & (1u << i)) != 0 && hwnd_) {
+            ::UnregisterHotKey(hwnd_, kSystemHotkeyIdBase + i);
+        }
+    }
+    systemHotkeyMask_ = 0;
+}
+
+void PellicApp::RefreshSystemHotkeys() noexcept {
+    UnregisterSystemHotkeys();
+    if (!IsPackagedApp() || shuttingDown_ || !hwnd_ || keyCaptureHwnd_ != nullptr) {
+        return;
+    }
+    for (const SystemHotkey& entry : SystemHotkeysToRegister(hotkeys_)) {
+        const int index = HotkeyActionIndex(entry.action);
+        if (::RegisterHotKey(hwnd_, kSystemHotkeyIdBase + index, entry.modifiers, entry.vk)) {
+            systemHotkeyMask_ |= 1u << index;
+        } else {
+            // Another app owns the combination; the keyboard hook still serves it.
+            LogError(L"hotkey", L"RegisterHotKey " + FormatHotkeyWide(hotkeys_[entry.action]) +
+                                    L" failed: " + FormatErrorCode(::GetLastError()));
+        }
+    }
 }
 
 void PellicApp::UninstallKeyboardHook() noexcept {
+    UnregisterSystemHotkeys();
+    systemPressVk_ = 0;
     if (keyboardHook_) {
         ::UnhookWindowsHookEx(keyboardHook_);
         keyboardHook_ = nullptr;
@@ -1262,6 +1320,7 @@ void PellicApp::OnRecordSessionExited(DWORD pid, DWORD exitCode) {
 
 void PellicApp::ApplyHotkeySettings() {
     hotkeys_ = SanitizeHotkeySet(settings_.hotkeys);
+    RefreshSystemHotkeys();
 }
 
 LRESULT PellicApp::HandleTestCapture(WPARAM wParam, LPARAM lParam) {
@@ -1366,6 +1425,7 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
     cb.onKeyCaptureChanged = [this](HWND captureHwnd) {
         keyCaptureHwnd_ = captureHwnd;
         swallowedVk_ = 0;
+        RefreshSystemHotkeys();
     };
     cb.onSettingsChanged = [this](const AppSettings& updated) {
         // The recorder child saves its own bar choices; keep whatever is on disk for those.

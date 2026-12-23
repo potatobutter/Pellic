@@ -1619,6 +1619,46 @@ void TestSettingsPersistence() {
     pellic::SetSettingsPathOverrideForTest(L"");
 }
 
+void TestSystemHotkeys() {
+    std::printf("Running TestSystemHotkeys...\n");
+    using pellic::HotkeyAction;
+    pellic::HotkeySet set = pellic::HotkeySet::Defaults();
+    const auto defaults = pellic::SystemHotkeysToRegister(set);
+    // Every default except the plain PrtScr of the region capture has a modifier.
+    ASSERT_EQ(defaults.size(), size_t{5});
+    for (const pellic::SystemHotkey& entry : defaults) {
+        ASSERT_TRUE(entry.action != HotkeyAction::CaptureRegion);
+        ASSERT_TRUE((entry.modifiers & MOD_NOREPEAT) != 0);
+        ASSERT_EQ(entry.vk, static_cast<uint32_t>(VK_SNAPSHOT));
+    }
+
+    set = pellic::HotkeySet{};
+    set[HotkeyAction::CaptureRegion] = pellic::Hotkey{VK_PAUSE, 0};
+    set[HotkeyAction::RecordRegion] = pellic::Hotkey{
+        'R', pellic::kModCtrl | pellic::kModAlt | pellic::kModShift | pellic::kModWin};
+    set[HotkeyAction::CaptureAllDisplays] = pellic::Hotkey{VK_F9, pellic::kModShift};
+    const auto chosen = pellic::SystemHotkeysToRegister(set);
+    ASSERT_EQ(chosen.size(), size_t{2});
+    if (chosen.size() == 2) {
+        ASSERT_TRUE(chosen[0].action == HotkeyAction::CaptureAllDisplays);
+        ASSERT_EQ(chosen[0].modifiers, static_cast<uint32_t>(MOD_SHIFT | MOD_NOREPEAT));
+        ASSERT_TRUE(chosen[1].action == HotkeyAction::RecordRegion);
+        ASSERT_EQ(chosen[1].modifiers,
+                  static_cast<uint32_t>(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT));
+        ASSERT_EQ(chosen[1].vk, static_cast<uint32_t>('R'));
+    }
+
+    using pellic::HotkeySource;
+    pellic::HotkeyDeduper dedup;
+    ASSERT_TRUE(dedup.Accept(HotkeyAction::CaptureRegion, HotkeySource::Hook, 1000));
+    ASSERT_TRUE(!dedup.Accept(HotkeyAction::CaptureRegion, HotkeySource::System, 1001));  // same press
+    ASSERT_TRUE(dedup.Accept(HotkeyAction::CaptureRegion, HotkeySource::Hook, 1050));     // next press
+    ASSERT_TRUE(dedup.Accept(HotkeyAction::RecordRegion, HotkeySource::System, 1051));    // other action
+    ASSERT_TRUE(!dedup.Accept(HotkeyAction::RecordRegion, HotkeySource::Hook, 1040));     // either order
+    ASSERT_TRUE(dedup.Accept(HotkeyAction::RecordRegion, HotkeySource::Hook, 2000));
+    ASSERT_TRUE(dedup.Accept(HotkeyAction::RecordRegion, HotkeySource::System, 2000 + pellic::HotkeyDeduper::kWindowMs));
+}
+
 void TestHotkeyModel() {
     std::printf("Running TestHotkeyModel...\n");
     using pellic::Hotkey;
@@ -4287,6 +4327,7 @@ int main(int argc, char** argv) {
     TestPackagedSettingsLayout();
     TestPackagedMode();
     TestHotkeyModel();
+    TestSystemHotkeys();
     TestRecordSettingsAndHotkeysPersistence();
     TestActiveMonitorSelection();
     TestControlBarPlacement();
