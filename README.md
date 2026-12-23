@@ -117,7 +117,7 @@ The log (`pellic.log`, about 2 MB at most) records start, exit and errors with e
 
 ### Microsoft Store build
 
-The MSIX package (`scripts\package-msix.ps1`, needs the Windows SDK) runs the same executable with package identity. Settings and thumbnails use the package's private copy of `%LOCALAPPDATA%\Pellic` (Windows redirects the writes), "Start with Windows" uses the app's Windows startup task (it appears under Settings > Apps > Startup and is respected if you switch it off there), and portable mode and the old-name migration do not apply. The Store build never runs elevated and has no "Capture over elevated apps" setting. Shortcuts with `Ctrl`, `Alt`, `Shift` or `Win` still work while an elevated app is in front; a single key such as plain `PrintScreen` does not, so assign a combination in the settings window if you need it there. See [PRIVACY.md](PRIVACY.md) for what Pellic stores (nothing leaves your PC).
+The MSIX package (`scripts\package-msix.ps1`, needs the Windows SDK) runs the same executable with package identity. Settings and thumbnails use the package's private copy of `%LOCALAPPDATA%\Pellic` (Windows redirects the writes), "Start with Windows" uses the app's Windows startup task (it appears under Settings > Apps > Startup and is respected if you switch it off there), and portable mode and the old-name migration do not apply. The Store build never runs elevated and has no "Capture over elevated apps" setting. Shortcuts with `Ctrl` or `Alt` still work while an elevated app is in front; a single key such as plain `PrintScreen` does not, so assign a combination in the settings window if you need it there. See [PRIVACY.md](PRIVACY.md) for what Pellic stores (nothing leaves your PC).
 
 ### Portable mode
 
