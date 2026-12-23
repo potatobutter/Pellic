@@ -3,11 +3,8 @@
 #include <windows.h>
 
 #include <appmodel.h>
-#include <shlobj.h>
 
 #include <mutex>
-
-#include "core/settings.h"
 
 namespace pellic {
 
@@ -49,32 +46,6 @@ std::wstring GetPackageFamilyName() {
     }
     name.resize(length - 1);  // length includes the terminator
     return name;
-}
-
-const wchar_t* AppExecutionAliasFileName() {
-    return L"pellic.exe";
-}
-
-std::wstring GetAppExecutionAliasPath() {
-    PWSTR localAppData = nullptr;
-    if (FAILED(::SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &localAppData))) {
-        return {};
-    }
-    std::wstring path = localAppData;
-    ::CoTaskMemFree(localAppData);
-    path += L"\\Microsoft\\WindowsApps\\";
-    path += AppExecutionAliasFileName();
-    return path;
-}
-
-std::wstring GetRelaunchExecutablePath() {
-    if (IsPackagedApp()) {
-        const std::wstring alias = GetAppExecutionAliasPath();
-        if (!alias.empty() && ::GetFileAttributesW(alias.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            return alias;
-        }
-    }
-    return GetCurrentExecutablePath();
 }
 
 void SetPackagedOverrideForTest(std::optional<bool> packaged) {

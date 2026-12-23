@@ -38,28 +38,56 @@ constexpr int kWindowMarginDip = 12;
 // action).
 enum class Card { General, Saving, Snap, Hotkey };
 
-constexpr int CardRowCount(Card card) noexcept {
+// The packaged (Store) build cannot elevate, so it has no elevation row. Every row, card and
+// content position below derives from IsSettingRowVisible: the rows after a hidden one move up
+// and nothing is left behind. A hidden row has no position of its own; never draw or hit test it.
+constexpr int kElevationRow = 0;
+
+constexpr bool IsSettingRowVisible(int row, bool packaged) noexcept {
+    return !(packaged && row == kElevationRow);
+}
+
+constexpr int CardFirstRow(Card card) noexcept {
     switch (card) {
-        case Card::General: return 5;
-        case Card::Saving: return 1;
-        case Card::Snap: return 4;
+        case Card::General: return 0;
+        case Card::Saving: return 5;
+        case Card::Snap: return 6;
+        case Card::Hotkey: return 0;
+    }
+    return 0;
+}
+
+// Visible setting rows of `card` that come before `endRow`.
+constexpr int VisibleRowsBefore(Card card, int endRow, bool packaged) noexcept {
+    int count = 0;
+    for (int row = CardFirstRow(card); row < endRow; ++row) {
+        count += IsSettingRowVisible(row, packaged) ? 1 : 0;
+    }
+    return count;
+}
+
+constexpr int CardRowCount(Card card, bool packaged = false) noexcept {
+    switch (card) {
+        case Card::General: return VisibleRowsBefore(card, CardFirstRow(Card::Saving), packaged);
+        case Card::Saving: return VisibleRowsBefore(card, CardFirstRow(Card::Snap), packaged);
+        case Card::Snap: return VisibleRowsBefore(card, kSettingRowCount, packaged);
         case Card::Hotkey: return kHotkeyActionCount;
     }
     return 0;
 }
 
-constexpr int CardHeightDip(Card card) noexcept {
+constexpr int CardHeightDip(Card card, bool packaged = false) noexcept {
     if (card == Card::Hotkey) {
         return kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
     }
-    return CardRowCount(card) * kRowHeightDip;
+    return CardRowCount(card, packaged) * kRowHeightDip;
 }
 
-constexpr int CardTopDip(Card card) noexcept {
-    constexpr int kGeneral = kOuterPadTopDip;
-    constexpr int kSaving = kGeneral + CardHeightDip(Card::General) + kCardGapDip;
-    constexpr int kSnap = kSaving + CardHeightDip(Card::Saving) + kCardGapDip;
-    constexpr int kHotkey = kSnap + CardHeightDip(Card::Snap) + kCardGapDip;
+constexpr int CardTopDip(Card card, bool packaged = false) noexcept {
+    const int kGeneral = kOuterPadTopDip;
+    const int kSaving = kGeneral + CardHeightDip(Card::General, packaged) + kCardGapDip;
+    const int kSnap = kSaving + CardHeightDip(Card::Saving, packaged) + kCardGapDip;
+    const int kHotkey = kSnap + CardHeightDip(Card::Snap, packaged) + kCardGapDip;
     switch (card) {
         case Card::General: return kGeneral;
         case Card::Saving: return kSaving;
@@ -75,11 +103,16 @@ constexpr Card CardForSettingRow(int row) noexcept {
     return Card::Snap;
 }
 
-// Top of a setting row (0..kSettingRowCount-1) in content coordinates.
-constexpr int SettingRowTopDip(int row) noexcept {
+// Top of a visible setting row (0..kSettingRowCount-1) in content coordinates.
+constexpr int SettingRowTopDip(int row, bool packaged = false) noexcept {
     const Card card = CardForSettingRow(row);
-    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 5 : 6;
-    return CardTopDip(card) + (row - firstRow) * kRowHeightDip;
+    return CardTopDip(card, packaged) + VisibleRowsBefore(card, row, packaged) * kRowHeightDip;
+}
+
+// A divider separates a visible row from the visible row above it in the same card.
+constexpr bool HasRowDivider(int row, bool packaged = false) noexcept {
+    return IsSettingRowVisible(row, packaged) &&
+           VisibleRowsBefore(CardForSettingRow(row), row, packaged) > 0;
 }
 
 struct SwatchRect {
@@ -151,12 +184,12 @@ inline SwatchRect SegmentItemIn(
     return SwatchRect{left, top, left + itemWidth, top + itemHeight};
 }
 
-constexpr int HotkeyRowTopDip(int index) noexcept {
-    return CardTopDip(Card::Hotkey) + kHotkeyCardPadDip + index * kHotkeyRowDip;
+constexpr int HotkeyRowTopDip(int index, bool packaged = false) noexcept {
+    return CardTopDip(Card::Hotkey, packaged) + kHotkeyCardPadDip + index * kHotkeyRowDip;
 }
 
-constexpr int ContentHeightDip() noexcept {
-    return CardTopDip(Card::Hotkey) + CardHeightDip(Card::Hotkey) + kOuterPadBottomDip;
+constexpr int ContentHeightDip(bool packaged = false) noexcept {
+    return CardTopDip(Card::Hotkey, packaged) + CardHeightDip(Card::Hotkey) + kOuterPadBottomDip;
 }
 
 // --- Scroll math (pixels) ---

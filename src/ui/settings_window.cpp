@@ -13,6 +13,7 @@
 #include <optional>
 #include <utility>
 
+#include "core/package_identity.h"
 #include "core/gdiplus_scope.h"
 #include "core/guide_color.h"
 #include "core/hotkeys.h"
@@ -291,6 +292,8 @@ struct SettingsWindow::Impl {
     SettingsCallbacks callbacks;
     AppSettings settings;
     bool isCurrentlyElevated = false;
+    // Resolved when the window is created; selects the layout without the elevation row.
+    bool packaged = false;
     // Windows accent resolved once when the window opens, for the `system` swatch fill.
     GuideColors systemGuideColors = DefaultGuideColors();
 
@@ -442,7 +445,7 @@ struct SettingsWindow::Impl {
     }
 
     int ContentHeightPx() const noexcept {
-        return Scale(ContentHeightDip());
+        return Scale(ContentHeightDip(packaged));
     }
 
     int MaxScrollPxNow() const noexcept {
@@ -523,14 +526,14 @@ struct SettingsWindow::Impl {
     // All rects below are in unscrolled content coordinates.
     RECT GetCardRect(settings_layout::Card card) const noexcept {
         const int padX = Scale(kOuterPadXDip);
-        const int top = Scale(settings_layout::CardTopDip(card));
-        const int cardH = Scale(settings_layout::CardHeightDip(card));
+        const int top = Scale(settings_layout::CardTopDip(card, packaged));
+        const int cardH = Scale(settings_layout::CardHeightDip(card, packaged));
         return RECT{padX, top, (std::max)(padX + 1, clientW - padX), top + cardH};
     }
 
     RECT GetRowRect(int rowIndex) const noexcept {
         const RECT card = GetCardRect(CardForSettingRow(rowIndex));
-        const int top = Scale(SettingRowTopDip(rowIndex));
+        const int top = Scale(SettingRowTopDip(rowIndex, packaged));
         const int rowH = Scale(kRowHeightDip);
         return RECT{card.left, top, card.right, top + rowH};
     }
@@ -644,8 +647,8 @@ struct SettingsWindow::Impl {
             }
         }
 
-        const RECT elevToggle = GetToggleRectForRow(0);
-        if (::PtInRect(&elevToggle, pt)) {
+        const RECT elevToggle = GetToggleRectForRow(kElevationRow);
+        if (IsSettingRowVisible(kElevationRow, packaged) && ::PtInRect(&elevToggle, pt)) {
             return HitControl::ElevationToggle;
         }
 
@@ -1272,17 +1275,15 @@ struct SettingsWindow::Impl {
                               hoveredControl == HitControl::LosslessToggle);
                 DrawCardFrame(g, settings_layout::Card::Snap, hoverSnap);
                 DrawCardFrame(g, settings_layout::Card::Hotkey, false);
-                DrawRowDivider(g, settings_layout::Card::General, 1);
-                DrawRowDivider(g, settings_layout::Card::General, 2);
-                DrawRowDivider(g, settings_layout::Card::General, 3);
-                DrawRowDivider(g, settings_layout::Card::General, 4);
-                DrawRowDivider(g, settings_layout::Card::Snap, 7);
-                DrawRowDivider(g, settings_layout::Card::Snap, 8);
-                DrawRowDivider(g, settings_layout::Card::Snap, 9);
+                for (int row = 0; row < kSettingRowCount; ++row) {
+                    if (HasRowDivider(row, packaged)) {
+                        DrawRowDivider(g, CardForSettingRow(row), row);
+                    }
+                }
             }
 
-            // Row 1: Capture elevated apps
-            {
+            // Row 1: Capture elevated apps (not in the packaged build)
+            if (IsSettingRowVisible(kElevationRow, packaged)) {
                 const RECT pillRc = GetStatusPillRect();
                 const RECT toggleRc = GetToggleRectForRow(0);
                 const bool hoverToggle = (hoveredControl == HitControl::ElevationToggle);
@@ -1900,6 +1901,7 @@ bool SettingsWindow::Open(
     state->hInst = hInst;
     state->settings = currentSettings;
     state->isCurrentlyElevated = isCurrentlyElevated;
+    state->packaged = IsPackagedApp();
     state->systemGuideColors = ResolveGuideColors(GuideColorMode::System);
     state->callbacks = callbacks;
     state->gdipScope.emplace();
@@ -1954,7 +1956,7 @@ bool SettingsWindow::Open(
     state->RecreateFonts();
 
     const int desiredClientW = ScaleDip(kClientWidthDip, state->dpiScale);
-    const int desiredClientH = ScaleDip(ContentHeightDip(), state->dpiScale);
+    const int desiredClientH = ScaleDip(ContentHeightDip(state->packaged), state->dpiScale);
     int winW = desiredClientW;
     int winH = desiredClientH;
     ComputeWindowSizeForClient(desiredClientW, desiredClientH, dpi > 0 ? dpi : 96u, winW, winH);

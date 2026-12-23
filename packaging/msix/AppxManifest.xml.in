@@ -7,10 +7,9 @@
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 desktop rescap">
+  IgnorableNamespaces="uap desktop rescap">
 
   <Identity
     Name="7D811E17.Pellic"
@@ -50,21 +49,12 @@
         <desktop:Extension Category="windows.startupTask" Executable="Pellic.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="PellicStartup" Enabled="false" DisplayName="Pellic" />
         </desktop:Extension>
-        <!-- pellic.exe in %LOCALAPPDATA%\Microsoft\WindowsApps: the way to start the packaged exe
-             elevated ("runas") for the "capture elevated apps" setting. -->
-        <uap3:Extension Category="windows.appExecutionAlias" Executable="Pellic.exe" EntryPoint="Windows.FullTrustApplication">
-          <uap3:AppExecutionAlias>
-            <desktop:ExecutionAlias Alias="pellic.exe" />
-          </uap3:AppExecutionAlias>
-        </uap3:Extension>
       </Extensions>
     </Application>
   </Applications>
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
-    <!-- Lets the app relaunch itself elevated to capture elevated windows. -->
-    <rescap:Capability Name="allowElevation" />
     <!-- WASAPI microphone capture in the recorder (only when the user turns it on). -->
     <DeviceCapability Name="microphone" />
   </Capabilities>

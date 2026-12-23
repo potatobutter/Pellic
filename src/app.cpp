@@ -172,7 +172,8 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
         }
     }
 
-    if (settings_.captureElevatedApps &&
+    if (!IsPackagedApp() &&  // the Store build declares no allowElevation
+        settings_.captureElevatedApps &&
         !IsProcessElevated() &&
         !options_.enableTestIpc &&
         !options_.noAutoElevate) {
@@ -1401,6 +1402,9 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
         }
     };
     cb.onRequestElevationChange = [this](bool targetElevated) -> bool {
+        if (IsPackagedApp()) {
+            return false;  // the settings window has no such row when packaged
+        }
         settings_.captureElevatedApps = targetElevated;
         SaveSettings(settings_);
         if (targetElevated != IsProcessElevated()) {
@@ -1408,7 +1412,7 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
                 ? RelaunchElevated(settingsWindow_.Handle(), L"--replace-existing")
                 : RelaunchUnelevated(L"--replace-existing");
             if (launched) {
-                if (settings_.launchAtStartup && !IsPackagedApp()) {
+                if (settings_.launchAtStartup) {
                     SyncStartupRegistration(true, targetElevated);
                 }
                 if (hwnd_ && ::IsWindow(hwnd_)) {

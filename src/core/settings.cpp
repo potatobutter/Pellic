@@ -600,6 +600,10 @@ AppSettings LoadSettings() {
         stickyActive, stickyWidth, stickyHeight,
         stickyWindow ? StickyTargetKind::Window : StickyTargetKind::Size});
     settings.hotkeys = SanitizeHotkeySet(loadedHotkeys);
+    if (IsPackagedApp()) {
+        // A value left by an unpackaged install is ignored: the Store build never elevates.
+        settings.captureElevatedApps = false;
+    }
     return settings;
 }
 
@@ -747,9 +751,10 @@ std::wstring GetCurrentExecutablePath() {
 }
 
 bool RelaunchElevated(HWND parentHwnd, const std::wstring& arguments) {
-    // Packaged: the alias, because the exe inside WindowsApps cannot be started with identity
-    // (or elevated) by path.
-    const std::wstring exePath = GetRelaunchExecutablePath();
+    if (IsPackagedApp()) {
+        return false;  // the Store build never elevates
+    }
+    const std::wstring exePath = GetCurrentExecutablePath();
     if (exePath.empty()) {
         return false;
     }
@@ -770,7 +775,7 @@ bool RelaunchElevated(HWND parentHwnd, const std::wstring& arguments) {
 }
 
 bool RelaunchUnelevated(const std::wstring& arguments) {
-    const std::wstring exePath = GetRelaunchExecutablePath();
+    const std::wstring exePath = GetCurrentExecutablePath();
     if (exePath.empty()) {
         return false;
     }

@@ -2239,6 +2239,39 @@ std::wstring ReadTextFile(const std::filesystem::path& path) {
 
 }  // namespace
 
+constexpr wchar_t kRelaunchProbeArg[] = L"--relaunch-probe";
+
+void TestPackagedSettingsLayout() {
+    std::printf("Running TestPackagedSettingsLayout...\n");
+    namespace sl = pellic::settings_layout;
+
+    ASSERT_TRUE(sl::IsSettingRowVisible(sl::kElevationRow, false));
+    ASSERT_TRUE(!sl::IsSettingRowVisible(sl::kElevationRow, true));
+    ASSERT_EQ(sl::CardRowCount(sl::Card::General, true), 4);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::General, true), 4 * sl::kRowHeightDip);
+
+    // No gap: the gallery row takes the hidden row's place, and everything below moves up by
+    // exactly one row.
+    ASSERT_EQ(sl::SettingRowTopDip(1, true), sl::CardTopDip(sl::Card::General, true));
+    for (int row = 1; row < sl::kSettingRowCount; ++row) {
+        ASSERT_TRUE(sl::IsSettingRowVisible(row, true));
+        ASSERT_EQ(sl::SettingRowTopDip(row, true), sl::SettingRowTopDip(row) - sl::kRowHeightDip);
+    }
+    for (int i = 0; i < pellic::kHotkeyActionCount; ++i) {
+        ASSERT_EQ(sl::HotkeyRowTopDip(i, true), sl::HotkeyRowTopDip(i) - sl::kRowHeightDip);
+    }
+    ASSERT_EQ(sl::ContentHeightDip(true), sl::ContentHeightDip() - sl::kRowHeightDip);
+
+    // No divider above the card's new first row, and none for the hidden one.
+    ASSERT_TRUE(!sl::HasRowDivider(0, true));
+    ASSERT_TRUE(!sl::HasRowDivider(1, true));
+    ASSERT_TRUE(sl::HasRowDivider(1, false));
+    ASSERT_TRUE(sl::HasRowDivider(2, true));
+    ASSERT_TRUE(!sl::HasRowDivider(5, true));
+    ASSERT_TRUE(!sl::HasRowDivider(6, true));
+    ASSERT_TRUE(sl::HasRowDivider(9, true));
+}
+
 void TestPackagedMode() {
     std::printf("Running TestPackagedMode...\n");
     namespace fs = std::filesystem;
@@ -2259,9 +2292,25 @@ void TestPackagedMode() {
     pellic::SetPackagedOverrideForTest(std::nullopt);
     ASSERT_TRUE(!pellic::IsPackagedApp());
     ASSERT_TRUE(pellic::GetPackageFamilyName().empty());
-    ASSERT_EQ(pellic::GetRelaunchExecutablePath(), pellic::GetCurrentExecutablePath());
-    const std::wstring alias = pellic::GetAppExecutionAliasPath();
-    ASSERT_TRUE(alias.size() > 20 && alias.ends_with(L"\\Microsoft\\WindowsApps\\pellic.exe"));
+
+    // Packaged mode never elevates: a capture_elevated_apps=1 left in settings.ini is ignored and
+    // the elevated relaunch refuses. (Should the refusal regress, the sentinel argument makes the
+    // relaunched test binary exit at once instead of running the suite again.)
+    {
+        const fs::path ini = root / L"elevated.ini";
+        {
+            std::ofstream out(ini, std::ios::binary);
+            out << "capture_elevated_apps=1\r\n";
+        }
+        pellic::SetSettingsPathOverrideForTest(ini.wstring());
+        pellic::SetPackagedOverrideForTest(false);
+        ASSERT_TRUE(pellic::LoadSettings().captureElevatedApps);
+        pellic::SetPackagedOverrideForTest(true);
+        ASSERT_TRUE(!pellic::LoadSettings().captureElevatedApps);
+        ASSERT_TRUE(!pellic::RelaunchElevated(nullptr, kRelaunchProbeArg));
+        pellic::SetPackagedOverrideForTest(std::nullopt);
+        pellic::SetSettingsPathOverrideForTest(L"");
+    }
 
     // Portable mode is ignored when packaged, even with the marker next to the executable.
     {
@@ -2342,12 +2391,16 @@ void TestPackagedMode() {
     pellic::SetStartupTaskBackendForTest(nullptr);
     pellic::SetPackagedOverrideForTest(std::nullopt);
 
-    // The manifest template and the code agree on the task id and the alias name.
+    // The manifest template agrees with the code on the task id, and asks for neither elevation
+    // nor the execution alias that only existed for the elevated relaunch.
     const std::wstring manifest = ReadTextFile(fs::path(PELLIC_SOURCE_DIR) / L"packaging" / L"msix" / L"AppxManifest.xml.in");
     ASSERT_TRUE(!manifest.empty());
     ASSERT_TRUE(manifest.find(std::wstring(L"TaskId=\"") + pellic::kStartupTaskId + L"\"") != std::wstring::npos);
-    ASSERT_TRUE(manifest.find(std::wstring(L"Alias=\"") + pellic::AppExecutionAliasFileName() + L"\"") != std::wstring::npos);
-    ASSERT_TRUE(manifest.find(L"Name=\"allowElevation\"") != std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"allowElevation") == std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"ExecutionAlias") == std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"appExecutionAlias") == std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"Name=\"runFullTrust\"") != std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"Name=\"microphone\"") != std::wstring::npos);
     ASSERT_TRUE(manifest.find(L"Name=\"7D811E17.Pellic\"") != std::wstring::npos);
 }
 
@@ -4209,7 +4262,10 @@ void TestUiText() {
     ASSERT_TRUE(std::wstring(pellic::UiLanguageCode(pellic::UiLanguage::English)) == L"en");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--relaunch-probe") == 0) {
+        return 0;  // see TestPackagedMode
+    }
     TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
     TestGdiplusScopeAndMemoryTrim();
@@ -4228,6 +4284,7 @@ int main() {
     TestSettingsLayout();
     TestMultiMonitorCropAndStitch();
     TestPortableMode();
+    TestPackagedSettingsLayout();
     TestPackagedMode();
     TestHotkeyModel();
     TestRecordSettingsAndHotkeysPersistence();

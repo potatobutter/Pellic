@@ -25,6 +25,7 @@
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/log.h"
+#include "core/package_identity.h"
 #include "core/settings.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
@@ -319,21 +320,30 @@ void DrawMockAppWindow(
     Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 30, 35, 45));
     g.FillRectangle(&titleBrush, x, y, w, titleH);
 
-    // Window dots
-    const std::array<Gdiplus::Color, 3> dots = {
-        Gdiplus::Color(255, 239, 68, 68),
-        Gdiplus::Color(255, 245, 158, 11),
-        Gdiplus::Color(255, 34, 197, 94),
-    };
-    for (int i = 0; i < 3; ++i) {
-        Gdiplus::SolidBrush dotBrush(dots[static_cast<size_t>(i)]);
-        g.FillEllipse(&dotBrush, x + 14.0f + static_cast<float>(i) * 18.0f, y + 12.0f, 10.0f, 10.0f);
+    // Windows 11 caption buttons (minimize, maximize, close) at the top right.
+    {
+        constexpr float kButtonW = 40.0f;
+        constexpr float kGlyph = 10.0f;
+        Gdiplus::Pen glyphPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
+        const float top = std::floor(y + (titleH - kGlyph) * 0.5f) + 0.5f;
+        auto glyphLeft = [&](int fromRight) {
+            return std::floor(x + w - kButtonW * static_cast<float>(fromRight) +
+                              (kButtonW - kGlyph) * 0.5f) + 0.5f;
+        };
+        const float minX = glyphLeft(3);
+        g.DrawLine(&glyphPen, minX, top + kGlyph * 0.5f, minX + kGlyph, top + kGlyph * 0.5f);
+        Gdiplus::GraphicsPath maxPath;
+        pellic::theme::AddRoundedRect(maxPath, glyphLeft(2), top, kGlyph, kGlyph, 2.0f);
+        g.DrawPath(&glyphPen, &maxPath);
+        const float closeX = glyphLeft(1);
+        g.DrawLine(&glyphPen, closeX, top, closeX + kGlyph, top + kGlyph);
+        g.DrawLine(&glyphPen, closeX + kGlyph, top, closeX, top + kGlyph);
     }
 
     Gdiplus::FontFamily ff(L"Segoe UI");
     Gdiplus::Font titleFont(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::SolidBrush titleTxt(Gdiplus::Color(255, 226, 232, 240));
-    g.DrawString(title, -1, &titleFont, Gdiplus::PointF(x + 76.0f, y + 9.0f), &titleTxt);
+    g.DrawString(title, -1, &titleFont, Gdiplus::PointF(x + 12.0f, y + 9.0f), &titleTxt);
 
     // Sidebar
     const float sideW = 136.0f;
@@ -3916,7 +3926,7 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     std::printf("Running TestCaptureOverlayLiveE2E...\n");
     const RECT virtualRect{0, 0, 1280, 720};
     const RECT win1Rect{90, 70, 650, 460};
-    const RECT win2Rect{560, 220, 1180, 640};
+    const RECT win2Rect{680, 220, 1240, 640};
 
     pellic::ImageBuffer mockDesktop = BuildMockDesktop(win1Rect, win2Rect);
     ASSERT_TRUE(!mockDesktop.Empty());
@@ -3957,7 +3967,7 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
     }
 
-    // 2. Drag selection from (220, 180) to (760, 490), capture overlay_drag.png -> exact drag rect
+    // 2. Drag selection from (220, 180) to (884, 490), capture overlay_drag.png -> exact drag rect
     {
         pellic::CaptureOverlay overlay;
         bool finished = false;
@@ -3970,17 +3980,17 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
 
         ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(220, 180));
-        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(760, 490));
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(884, 490));
         PumpMessages(30);
 
         const std::wstring dragPng = (screenshotsDir / L"overlay_drag.png").wstring();
         ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, dragPng));
         ASSERT_TRUE(std::filesystem::exists(dragPng));
 
-        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(760, 490));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(884, 490));
         PumpMessages(30);
 
-        const RECT expectedDrag{220, 180, 760, 490};
+        const RECT expectedDrag{220, 180, 884, 490};
         ASSERT_TRUE(finished);
         ASSERT_TRUE(result.accepted);
         ASSERT_TRUE(::EqualRect(&result.screenRect, &expectedDrag) != FALSE);
@@ -5566,6 +5576,61 @@ void TestSettingsWindowLiveE2E(
 // and re-measure in place, with no reopening, the editor keeps its work and the gallery its selection,
 // and switching back renders exactly what was there before. The settings callback below is the one
 // PellicApp installs (apply the language, then refresh the open windows).
+// The Store build's settings window: no elevation row, no gap, and nothing to hit where it was.
+void TestPackagedSettingsWindowE2E(
+    HINSTANCE hInst,
+    const std::filesystem::path& screenshotsDir,
+    pellic::UiLanguage language) {
+    std::printf("Running TestPackagedSettingsWindowE2E (%s)...\n",
+                language == pellic::UiLanguage::English ? "en" : "ja");
+    namespace sl = pellic::settings_layout;
+    pellic::SetUiLanguageOverrideForTest(language);
+    pellic::SetPackagedOverrideForTest(true);
+
+    pellic::SettingsWindow settingsWnd;
+    int elevationRequests = 0;
+    int changedCount = 0;
+    pellic::AppSettings lastSettings{};
+    pellic::SettingsCallbacks cb;
+    cb.onRequestElevationChange = [&](bool) {
+        ++elevationRequests;
+        return true;
+    };
+    cb.onSettingsChanged = [&](const pellic::AppSettings& updated) {
+        ++changedCount;
+        lastSettings = updated;
+    };
+
+    const pellic::AppSettings initial{false, 7000u, true, false};
+    ASSERT_TRUE(settingsWnd.Open(hInst, nullptr, initial, false, cb));
+    const HWND hwnd = settingsWnd.Handle();
+    ASSERT_TRUE(hwnd != nullptr);
+    PumpMessages(60);
+    ASSERT_TRUE(SaveWindowSnapshotPng(
+        hwnd, (screenshotsDir / ScreenshotName(L"settings_packaged", language)).wstring()));
+
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+    RECT client{};
+    ASSERT_TRUE(::GetClientRect(hwnd, &client) != FALSE);
+    ASSERT_TRUE(client.bottom <= pellic::ScaleDip(sl::ContentHeightDip(true), dpi));
+
+    // The first visible row is the gallery toggle, where the elevation toggle used to be.
+    const int x = static_cast<int>(client.right) - pellic::ScaleDip(sl::kOuterPadXDip, dpi) -
+                  pellic::ScaleDip(sl::kCardPadXDip, dpi) - pellic::ScaleDip(8, dpi);
+    const int y = pellic::ScaleDip(sl::SettingRowTopDip(1, true), dpi) +
+                  pellic::ScaleDip(sl::kRowHeightDip, dpi) / 2;
+    ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    PumpMessages(20);
+    ASSERT_EQ(elevationRequests, 0);
+    ASSERT_EQ(changedCount, 1);
+    ASSERT_TRUE(!lastSettings.galleryAutoShow);
+    ASSERT_TRUE(!lastSettings.captureElevatedApps);
+
+    settingsWnd.CloseAndRelease();
+    pellic::SetPackagedOverrideForTest(std::nullopt);
+}
+
 void TestLanguageFollowsOpenWindows(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
@@ -6255,6 +6320,7 @@ int main() {
         TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir, language);
         TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir, language);
         TestSettingsWindowLiveE2E(hInst, screenshotsDir, language);
+        TestPackagedSettingsWindowE2E(hInst, screenshotsDir, language);
     }
     // A live language change with a gallery and an editor already open.
     TestLanguageFollowsOpenWindows(hInst, SeedTestJpegs(tmpDir), tmpDir);
