@@ -1,0 +1,30 @@
+name: Gallery cache measurement
+on:
+  workflow_dispatch:
+  push:
+    branches: [10wh/reduce-refresh-work]
+    paths:
+      - .github/workflows/gallery-cache.yml
+      - CMakeLists.txt
+      - src/ui/gallery_cache.h
+      - src/ui/gallery_window.cpp
+      - tests/test_gallery_cache.cpp
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Compile gallery and synthetic test
+        run: cmake --build build --parallel 2 --target pellic_core pellic_gallery_cache_tests
+      - name: Compare synthetic gallery cache selections
+        env:
+          PELLIC_BENCH_GALLERY: "1"
+        run: ctest --test-dir build -V --no-tests=error -R "^pellic_gallery_cache_tests$"

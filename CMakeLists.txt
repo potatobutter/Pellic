@@ -181,6 +181,10 @@ endif()
 
 enable_testing()
 
+add_executable(pellic_gallery_cache_tests tests/test_gallery_cache.cpp)
+target_include_directories(pellic_gallery_cache_tests PRIVATE src)
+add_test(NAME pellic_gallery_cache_tests COMMAND pellic_gallery_cache_tests)
+
 add_executable(pellic_state_tests tests/test_state.cpp)
 target_include_directories(pellic_state_tests PRIVATE src)
 add_test(NAME pellic_state_tests COMMAND pellic_state_tests)
