@@ -1,7 +1,9 @@
 #include "ui/gallery_cache.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -44,6 +46,68 @@ auto Previous(Cache& cache, const std::vector<Item>& items, int midpoint) {
     }
     return worst;
 }
+
+constexpr int kSelections = 37;
+constexpr int kBatches = 8;
+constexpr int kPairs = 7;
+using Trace = std::array<int, kSelections * kBatches>;
+
+// Keep construction outside the timed region. Reinsert the evicted entry to
+// simulate a repeated request while keeping the candidate set identical.
+template<bool Legacy, bool Reinsert>
+double Measure(const Cache& initial, const std::vector<Item>& items, Trace& trace) {
+    Cache cache = initial;
+    const int first = static_cast<int>(items.size()) - kSelections;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    for (int i = 0; i < kBatches * kSelections; ++i) {
+        const int mid = first + i % kSelections;
+        const auto victim = Legacy ? Previous(cache, items, mid) : pellic::FarthestThumbnail(cache, mid);
+        const int index = victim->second.itemIndex;
+        trace[i] = index;
+        if constexpr (Reinsert) {
+            const Entry entry = victim->second;
+            cache.erase(victim);
+            cache.emplace(items[index].path, entry);
+        }
+    }
+    const auto elapsed = Clock::now() - start;
+    return std::chrono::duration<double, std::micro>(elapsed).count() / kBatches;
+}
+
+template<bool Reinsert>
+bool Compare(const Cache& cache, const std::vector<Item>& items) {
+    std::array<double, kPairs> before{}, after{};
+    for (int pair = 0; pair < kPairs; ++pair) {
+        Trace expected{}, actual{};
+        auto oldRun = [&] { before[pair] = Measure<true, Reinsert>(cache, items, expected); };
+        auto newRun = [&] { after[pair] = Measure<false, Reinsert>(cache, items, actual); };
+        if (pair % 2 == 0) {
+            oldRun();
+            newRun();
+        } else {
+            newRun();
+            oldRun();
+        }
+        if (expected != actual) return false;
+    }
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    std::printf("%zu items, %s, median us per %d calls (%d pairs, %d batches): old %.3f new %.3f\n",
+        items.size(), Reinsert ? "select+erase+reinsert" : "select",
+        kSelections, kPairs, kBatches, before[kPairs / 2], after[kPairs / 2]);
+    return true;
+}
+
+bool Benchmark(int count) {
+    std::vector<Item> items;
+    Cache cache;
+    for (int i = 0; i < count; ++i) {
+        items.push_back({L"Gallery/Capture-" + std::to_wstring(100000 + i) + L".png"});
+        if (i >= count - kSelections) cache.emplace(items.back().path, Entry{i});
+    }
+    return Compare<false>(cache, items) && Compare<true>(cache, items);
+}
 } // namespace
 
 int main() {
@@ -59,21 +123,16 @@ int main() {
         if (Previous(cache, items, mid) != pellic::FarthestThumbnail(cache, mid)) return 2;
     }
 
-    using Clock = std::chrono::steady_clock;
-    Clock::duration before{}, after{};
-    for (int mid = 9963; mid < 10000; ++mid) {
-        const auto start = Clock::now();
-        const auto expected = Previous(cache, items, mid);
-        const auto split = Clock::now();
-        const auto actual = pellic::FarthestThumbnail(cache, mid);
-        const auto end = Clock::now();
-        if (actual != expected) return 3;
-        before += split - start;
-        after += end - split;
+    // The two endpoints are equally distant. The first in iteration order wins.
+    const auto firstEndpoint = std::find_if(cache.begin(), cache.end(), [](const auto& pair) {
+        return pair.second.itemIndex == 9963 || pair.second.itemIndex == 9999;
+    });
+    if (pellic::FarthestThumbnail(cache, 9981) != firstEndpoint) return 3;
+    if (std::getenv("PELLIC_BENCH_GALLERY")) {
+        for (int count : {37, 1000, 10000}) {
+            if (!Benchmark(count)) return 9;
+        }
     }
-    std::printf("37 victim selections, 10000 items, ns: old %.0f new %.0f\n",
-        std::chrono::duration<double, std::nano>(before).count(),
-        std::chrono::duration<double, std::nano>(after).count());
 
     std::reverse(items.begin(), items.end());
     items[1].modifiedTime++;
