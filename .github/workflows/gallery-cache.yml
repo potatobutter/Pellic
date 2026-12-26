@@ -1,0 +1,17 @@
+name: Gallery cache measurement
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compare synthetic gallery cache selections
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /O2 /Isrc tests\test_gallery_cache.cpp && test_gallery_cache.exe
