@@ -34,6 +34,7 @@
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
 #include "core/ui_text.h"
+#include "ui/gallery_cache.h"
 #include "ui/ole_drag_drop.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -112,6 +113,7 @@ struct OleInitScope {
 };
 
 struct CachedThumbnail {
+    int itemIndex = 0;
     uint64_t modifiedTime = 0;
     uint64_t fileSize = 0;
     int maxWidth = 0;
@@ -1040,18 +1042,9 @@ struct GalleryWindow::Impl {
             byPath.emplace(item.path, &item);
         }
 
-        // Remove stale or modified thumbnails from cache.
-        for (auto it = thumbCache.begin(); it != thumbCache.end();) {
-            const auto found = byPath.find(it->first);
-            if (found == byPath.end() ||
-                found->second->modifiedTime != it->second.modifiedTime ||
-                found->second->fileSize != it->second.fileSize ||
-                (!highlightPath.empty() && PathsEqualInsensitive(it->first, highlightPath))) {
-                it = thumbCache.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        RefreshThumbnailIndices(thumbCache, byPath, items.data(), [&](const std::wstring& path) {
+            return !highlightPath.empty() && PathsEqualInsensitive(path, highlightPath);
+        });
 
         // Drop queued requests for captures that vanished or changed on disk.
         for (auto it = pendingThumbs.begin(); it != pendingThumbs.end();) {
@@ -1225,6 +1218,7 @@ struct GalleryWindow::Impl {
         }
 
         CachedThumbnail entry;
+        entry.itemIndex = index;
         entry.modifiedTime = item.modifiedTime;
         entry.fileSize = item.fileSize;
         entry.maxWidth = result.request.maxWidth;
@@ -1257,29 +1251,8 @@ struct GalleryWindow::Impl {
     }
 
     void EvictFarthestThumbnails(int viewportMidIndex) {
-        std::unordered_map<std::wstring, int> indexMap;
-        indexMap.reserve(items.size());
-        for (size_t i = 0; i < items.size(); ++i) {
-            indexMap.emplace(items[i].path, static_cast<int>(i));
-        }
-
         while (thumbCache.size() > kMaxCachedThumbnails) {
-            auto worstIt = thumbCache.end();
-            int worstDistance = -1;
-            for (auto it = thumbCache.begin(); it != thumbCache.end(); ++it) {
-                const auto idxIt = indexMap.find(it->first);
-                const int dist = (idxIt == indexMap.end())
-                    ? 0x3FFFFFFF
-                    : std::abs(idxIt->second - viewportMidIndex);
-                if (dist > worstDistance) {
-                    worstDistance = dist;
-                    worstIt = it;
-                }
-            }
-            if (worstIt == thumbCache.end()) {
-                break;
-            }
-            thumbCache.erase(worstIt);
+            thumbCache.erase(FarthestThumbnail(thumbCache, viewportMidIndex));
         }
     }
 
